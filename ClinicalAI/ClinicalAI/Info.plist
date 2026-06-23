@@ -48,6 +48,8 @@
 	<string>ClinicalAI accesses the camera on your Meta AI glasses to capture physical exam findings during patient encounters.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>ClinicalAI records audio through your glasses microphone during patient encounters to generate clinical documentation.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>ClinicalAI transcribes the encounter audio on-device to generate clinical documentation — audio is never sent to a third-party speech service.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

@@ -16,6 +16,7 @@
 // Pattern: LLMServiceProtocol → LLMService (live) + MockLLMService (development/testing).
 
 import Foundation
+import Speech
 
 // MARK: - LLMServiceError
 
@@ -31,6 +32,8 @@ enum LLMServiceError: LocalizedError {
     case jsonParsingFailed(String)
     /// Claude returned a message with no content blocks (empty response).
     case noContentInResponse
+    /// On-device speech recognition failed or is unavailable.
+    case transcriptionFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -45,6 +48,8 @@ enum LLMServiceError: LocalizedError {
             return "Could not parse the note returned by Claude: \(detail)"
         case .noContentInResponse:
             return "Claude returned an empty response. Please try again."
+        case .transcriptionFailed(let reason):
+            return "Audio transcription failed: \(reason)"
         }
     }
 }
@@ -204,6 +209,18 @@ protocol LLMServiceProtocol {
     ///   - question: The physician's specific question or concern.
     /// - Returns: A throwing async stream of text tokens (individual words or sub-word pieces).
     func streamDiagnosticConsultation(for session: EncounterSession, question: String) -> AsyncThrowingStream<String, Error>
+
+    /// Transcribes raw 16 kHz mono 16-bit PCM audio using on-device SFSpeechRecognizer.
+    ///
+    /// The audio is written to a temporary WAV file (WAV header prepended to the raw PCM),
+    /// fed to SFSpeechRecognizer, and the temp file is deleted immediately after.
+    ///
+    /// - Parameter audioData: Raw 16-bit little-endian PCM bytes at 16 kHz, mono.
+    ///   This is the format produced by the AVAudioEngine tap in GlassesService.
+    /// - Returns: The physician's speech as a plain text string.
+    /// - Throws: `LLMServiceError.transcriptionFailed` if speech recognition is unavailable
+    ///   or authorization was denied.
+    func transcribeAudio(_ audioData: Data) async throws -> String
 }
 
 // MARK: - LLMService (Live)
@@ -286,7 +303,101 @@ final class LLMService: LLMServiceProtocol {
             throw LLMServiceError.noContentInResponse
         }
 
-        return try parseNoteResponse(rawText: rawText, sessionId: session.id)
+        let note = try parseNoteResponse(rawText: rawText, sessionId: session.id)
+        print("ClinicalAI 📝 note generation complete")
+        return note
+    }
+
+    func transcribeAudio(_ audioData: Data) async throws -> String {
+        guard !audioData.isEmpty else {
+            throw LLMServiceError.transcriptionFailed("No audio data to transcribe.")
+        }
+
+        // Request speech recognition authorization if needed.
+        let authStatus = SFSpeechRecognizer.authorizationStatus()
+        if authStatus != .authorized {
+            let granted: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
+            }
+            guard granted == .authorized else {
+                throw LLMServiceError.transcriptionFailed(
+                    "Speech recognition permission denied. Enable it in Settings → Privacy → Speech Recognition."
+                )
+            }
+        }
+
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
+              recognizer.isAvailable else {
+            throw LLMServiceError.transcriptionFailed(
+                "SFSpeechRecognizer is not available on this device or locale."
+            )
+        }
+
+        // Write the PCM bytes to a temporary WAV file so SFSpeechURLRecognitionRequest can read it.
+        let wavData = buildWAVData(from: audioData)
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".wav")
+        try wavData.write(to: tempURL)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let request = SFSpeechURLRecognitionRequest(url: tempURL)
+        request.shouldReportPartialResults = false
+        // Allow server-side recognition for better medical vocabulary accuracy.
+        request.requiresOnDeviceRecognition = false
+
+        return try await withCheckedThrowingContinuation { continuation in
+            var didResume = false
+            recognizer.recognitionTask(with: request) { result, error in
+                guard !didResume else { return }
+                if let error {
+                    didResume = true
+                    continuation.resume(throwing: LLMServiceError.transcriptionFailed(error.localizedDescription))
+                } else if let result, result.isFinal {
+                    didResume = true
+                    continuation.resume(returning: result.bestTranscription.formattedString)
+                }
+            }
+        }
+    }
+
+    /// Builds a 16-bit mono PCM WAV file by prepending the 44-byte RIFF header to raw PCM bytes.
+    ///
+    /// The input is assumed to be 16 kHz, 1 channel, 16-bit little-endian PCM — the exact format
+    /// produced by the AVAudioEngine tap in GlassesService. SFSpeechURLRecognitionRequest accepts
+    /// this WAV format directly.
+    private func buildWAVData(from pcmData: Data) -> Data {
+        let sampleRate: UInt32 = 16_000
+        let channels: UInt16  = 1
+        let bitsPerSample: UInt16 = 16
+        let byteRate   = sampleRate * UInt32(channels) * UInt32(bitsPerSample) / 8
+        let blockAlign = channels * bitsPerSample / 8
+        let dataSize   = UInt32(pcmData.count)
+
+        var wav = Data()
+        wav.reserveCapacity(44 + pcmData.count)
+
+        // Helper to append any FixedWidthInteger as little-endian bytes.
+        func appendLE<T: FixedWidthInteger>(_ v: T) {
+            var le = v.littleEndian
+            wav.append(Data(bytes: &le, count: MemoryLayout<T>.size))
+        }
+
+        wav.append(contentsOf: "RIFF".utf8)     // chunk ID
+        appendLE(36 + dataSize)                  // RIFF chunk size
+        wav.append(contentsOf: "WAVE".utf8)      // format
+        wav.append(contentsOf: "fmt ".utf8)      // sub-chunk 1 ID
+        appendLE(UInt32(16))                     // sub-chunk 1 size (PCM)
+        appendLE(UInt16(1))                      // audio format = PCM
+        appendLE(channels)
+        appendLE(sampleRate)
+        appendLE(byteRate)
+        appendLE(blockAlign)
+        appendLE(bitsPerSample)
+        wav.append(contentsOf: "data".utf8)      // sub-chunk 2 ID
+        appendLE(dataSize)                       // sub-chunk 2 size
+        wav.append(pcmData)
+
+        return wav
     }
 
     func streamDiagnosticConsultation(for encounterSession: EncounterSession, question: String) -> AsyncThrowingStream<String, Error> {
@@ -365,9 +476,12 @@ final class LLMService: LLMServiceProtocol {
 
         // Include the transcript even if it is empty — Claude handles sparse data gracefully.
         let transcript = session.fullTranscript.isEmpty
-            ? "(No audio transcript available for this encounter.)"
+            ? "No audio transcript available — generate note from visual findings and any available context."
             : session.fullTranscript
         blocks.append(.text("Encounter transcript:\n\(transcript)"))
+
+        let imageCount = session.examFindings.filter { $0.image != nil }.count
+        print("ClinicalAI 📝 generating note with transcript (\(session.fullTranscript.split(separator: " ").count) words) + \(imageCount) images")
 
         // Append each exam finding. When an image is present, the adjacent annotation
         // text block tells Claude which body system the image belongs to.
@@ -602,6 +716,12 @@ class MockLLMService: LLMServiceProtocol {
             rawJSON: rawJSON,
             isEdited: false
         )
+    }
+
+    func transcribeAudio(_ audioData: Data) async throws -> String {
+        // Return a plausible mock transcript so the note-generation prompt has something to work with.
+        try await Task.sleep(for: .milliseconds(800))
+        return "Patient presents with productive cough, fever of 38.9 degrees Celsius, and right-sided pleuritic chest pain for three days. He denies hemoptysis. He is a former smoker, quit eight years ago. On exam, decreased breath sounds at the right lower lobe with crackles."
     }
 
     func streamDiagnosticConsultation(for session: EncounterSession, question: String) -> AsyncThrowingStream<String, Error> {

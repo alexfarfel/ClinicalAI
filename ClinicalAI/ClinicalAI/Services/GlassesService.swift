@@ -569,6 +569,7 @@ final class GlassesService: GlassesServiceProtocol {
         // device, then tap the AVAudioEngine input node for PCM buffers.
         let (stream, continuation) = AsyncStream.makeStream(of: AudioChunk.self)
         audioContinuation = continuation
+        print("ClinicalAI 📝 audio capture started")
 
         do {
             try configureAudioSession()
@@ -605,7 +606,7 @@ final class GlassesService: GlassesServiceProtocol {
         // Bridge the Announcer-style photoDataPublisher to async/await via a continuation.
         // capturePhoto(format:) tells the SDK to capture; the photo arrives on the
         // photoDataListenerToken callback which resolves this continuation.
-        return try await withCheckedThrowingContinuation { [weak self] continuation in
+        let photoData = try await withCheckedThrowingContinuation { [weak self] continuation in
             guard let self else {
                 continuation.resume(throwing: GlassesServiceError.notConnected)
                 return
@@ -620,6 +621,8 @@ final class GlassesService: GlassesServiceProtocol {
                 ))
             }
         }
+        print("ClinicalAI 📝 photo captured — \(photoData.count) bytes")
+        return photoData
     }
 
     // MARK: - Registration (called from ClinicalAIApp)
@@ -720,14 +723,14 @@ final class GlassesService: GlassesServiceProtocol {
     /// Configures AVAudioSession to receive microphone input from the glasses.
     ///
     /// The Ray-Ban Meta glasses appear as a standard Bluetooth HFP device in iOS.
-    /// `.allowBluetooth` routes the mic input through them when they are the active
-    /// Bluetooth audio source.
+    /// `.record` + `.measurement` disables automatic gain control and noise suppression so
+    /// the raw clinical audio is preserved. `.allowBluetooth` routes through the HFP mic.
     private func configureAudioSession() throws {
         let avAudioSession = AVAudioSession.sharedInstance()
         try avAudioSession.setCategory(
-            .playAndRecord,
-            mode: .default,
-            options: [.allowBluetooth, .defaultToSpeaker]
+            .record,
+            mode: .measurement,
+            options: [.allowBluetooth]
         )
         // 16 kHz is the sample rate most ASR engines (including SFSpeechRecognizer) prefer.
         try avAudioSession.setPreferredSampleRate(16_000)
@@ -735,19 +738,25 @@ final class GlassesService: GlassesServiceProtocol {
     }
 
     /// Installs an AVAudioEngine input tap and forwards 16-bit PCM buffers as AudioChunks.
+    ///
+    /// Taps with Float32 (AVAudioEngine's native internal format) to maximise Bluetooth HFP
+    /// compatibility, then converts each frame to Int16 before yielding. The resulting
+    /// AudioChunk.data is raw 16-bit little-endian PCM at 16 kHz mono — exactly the layout
+    /// expected by the WAV builder in EncounterViewModel / LLMService.
     private func startAudioEngine(continuation: AsyncStream<AudioChunk>.Continuation) throws {
         let engine = AVAudioEngine()
         audioEngine = engine
 
         let inputNode = engine.inputNode
 
-        // Request 16-bit, 16 kHz, mono PCM. AVAudioEngine resamples automatically if the
-        // Bluetooth device reports a different hardware sample rate.
+        // Float32 non-interleaved is AVAudioEngine's preferred internal format; it avoids
+        // sample-rate-conversion failures that can occur when requesting Int16 directly from
+        // some Bluetooth HFP drivers.
         let captureFormat = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
+            commonFormat: .pcmFormatFloat32,
             sampleRate: 16_000,
             channels: 1,
-            interleaved: true
+            interleaved: false
         ) ?? inputNode.outputFormat(forBus: 0)
 
         // 1 600 frames ≈ 100 ms at 16 kHz.
@@ -758,12 +767,21 @@ final class GlassesService: GlassesServiceProtocol {
             bufferSize: bufferSize,
             format: captureFormat
         ) { buffer, _ in
-            guard let channelData = buffer.int16ChannelData?[0] else { return }
             let frameCount = Int(buffer.frameLength)
-            let pcmData = Data(
-                bytes: channelData,
-                count: frameCount * MemoryLayout<Int16>.size
-            )
+            guard frameCount > 0 else { return }
+
+            // Convert Float32 [-1.0, 1.0] → Int16 [-32768, 32767].
+            var int16Samples = [Int16](repeating: 0, count: frameCount)
+            if let floatPtr = buffer.floatChannelData?[0] {
+                for i in 0..<frameCount {
+                    let clamped = Swift.max(-1.0, Swift.min(1.0, floatPtr[i]))
+                    int16Samples[i] = Int16(clamped * Float(Int16.max))
+                }
+            } else if let int16Ptr = buffer.int16ChannelData?[0] {
+                for i in 0..<frameCount { int16Samples[i] = int16Ptr[i] }
+            }
+
+            let pcmData = int16Samples.withUnsafeBytes { Data($0) }
             continuation.yield(AudioChunk(
                 data: pcmData,
                 timestamp: Date(),

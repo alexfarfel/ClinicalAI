@@ -1,9 +1,14 @@
 # ClinicalAI
 
 ## Current Status (update this each session)
-- Prompts 1-7 COMPLETE
-- @MainActor concurrency cascade resolved — see rules below
-- Next: live test with physical glasses
+- Prompts 1-7 COMPLETE + real audio/photo/note-gen wired up
+- Pre-encounter consent sheet with timestamp added
+- Audio capture fixed: .record + .measurement + allowBluetooth, Float32→Int16 tap
+- SFSpeechRecognizer transcription in LLMService.transcribeAudio()
+- Photo capture now pre-fires before annotation sheet; image shown in sheet
+- Note generation uses real transcript + real images via Claude multimodal API
+- Console logs: 📝 audio capture started/stopped, transcription, photo, note generation
+- Next: first real encounter test end-to-end
 
 ## What this is
 An iOS app that pairs with Meta AI smart glasses to function as an ambient clinical 
@@ -100,13 +105,22 @@ Services are injected via protocol so they can be swapped for mocks during devel
 - Previously had broken submodule — fixed in commit 54d80b1
 - Always commit from ~/Desktop/ClinicalAI
 
-## Current Status
-- Prompts 1-5 complete
-- Meta glasses CONNECTED and working ✅
-- Registration, camera permission, devicesStream all working
-- Next: Prompt 6 — Note review UI
-- Next: Prompt 7 — AI diagnostic partner
-- Then: test full encounter with glasses
+## Current Status — COMPLETE
+- ✅ Prompt 1: Project scaffold
+- ✅ Prompt 2: Data models
+- ✅ Prompt 3: GlassesService — real MWDAT SDK connected
+- ✅ Prompt 4: LLMService — Claude API with Keychain
+- ✅ Prompt 5: EncounterView — recording with glasses
+- ✅ Prompt 6: NoteView — SOAP note review and export
+- ✅ Prompt 7: DiagnosticView — AI diagnostic partner
+- ✅ Meta glasses connected and authenticated
+- ✅ All code on GitHub
+
+## Next Steps
+- Run first real encounter test with glasses
+- IRB approval before any real patient data
+- Share with e-HAIL and clinical informatics faculty
+- Distribute via Meta release channel to pilot users
 
 ## MWDAT SDK Facts
 - Correct imports: import

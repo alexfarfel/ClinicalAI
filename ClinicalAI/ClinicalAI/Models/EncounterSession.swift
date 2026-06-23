@@ -134,6 +134,10 @@ struct EncounterSession: Identifiable, Codable, Equatable {
     /// The current lifecycle state of this session.
     var status: EncounterStatus
 
+    /// Wall-clock time when the physician confirmed patient consent.
+    /// Nil if the encounter was started without the consent screen (e.g., in development/preview).
+    var consentTimestamp: Date? = nil
+
     // MARK: Derived helpers
 
     /// The full encounter transcript, assembled by joining all segment transcriptions

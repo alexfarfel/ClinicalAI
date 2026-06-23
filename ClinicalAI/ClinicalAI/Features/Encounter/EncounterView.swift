@@ -36,6 +36,16 @@ struct EncounterView: View {
     @State private var showDiagnosticView = false
     @State private var showFlash = false
 
+    // Consent sheet state — populated when the physician selects a glasses device.
+    @State private var pendingConsentDevice: GlassesDevice?
+    @State private var showConsentSheet = false
+    @State private var consentAcknowledged = false
+
+    // Photo pre-capture — the image is captured from the glasses BEFORE the annotation
+    // sheet opens so the physician sees the actual photo while writing their annotation.
+    @State private var capturedPhotoData: Data?
+    @State private var isCapturingPhoto = false
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -58,6 +68,7 @@ struct EncounterView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbarContent }
             // ── Sheets ────────────────────────────────────────────────────────────
+            .sheet(isPresented: $showConsentSheet) { consentSheet }
             .sheet(isPresented: $showAnnotationSheet) { annotationSheet }
             .sheet(isPresented: $showHardwareMapping) { HardwareMappingView() }
             // ── Navigation ────────────────────────────────────────────────────────
@@ -242,7 +253,10 @@ struct EncounterView: View {
     private func deviceListRows(_ devices: [GlassesDevice]) -> some View {
         ForEach(devices, id: \GlassesDevice.id) { (device: GlassesDevice) in
             Button {
-                Task { await viewModel.connect(to: device) }
+                // Show consent sheet before connecting; actual connect happens on confirmation.
+                pendingConsentDevice = device
+                consentAcknowledged = false
+                showConsentSheet = true
             } label: {
                 HStack(spacing: 14) {
                     Image(systemName: "eyeglasses")
@@ -295,16 +309,30 @@ struct EncounterView: View {
     private var captureSection: some View {
         VStack(spacing: 6) {
             Button {
-                showAnnotationSheet = true
+                // Capture the photo from the glasses FIRST so the physician sees
+                // the actual image while writing their annotation.
+                isCapturingPhoto = true
+                Task {
+                    let data = await viewModel.capturePhotoFromGlasses()
+                    capturedPhotoData = data
+                    isCapturingPhoto = false
+                    showAnnotationSheet = true
+                }
             } label: {
-                Label("Capture Exam Finding", systemImage: "camera.viewfinder")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 14)
+                if isCapturingPhoto {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                } else {
+                    Label("Capture Exam Finding", systemImage: "camera.viewfinder")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                }
             }
             .buttonStyle(.borderedProminent)
             .tint(.blue)
-            .disabled(viewModel.state != .recording)
+            .disabled(viewModel.state != .recording || isCapturingPhoto)
 
             // Hardware hint — derived from the live mapping so it updates if the
             // physician reconfigures their button assignments in HardwareMappingView.
@@ -439,6 +467,18 @@ struct EncounterView: View {
     private var annotationSheet: some View {
         NavigationStack {
             Form {
+                // Show the captured image so the physician can annotate what they see.
+                if let data = capturedPhotoData, let img = UIImage(data: data) {
+                    Section {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFit()
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    } header: {
+                        Text("Captured Image")
+                    }
+                }
+
                 Section {
                     TextField(
                         "e.g., Right lower lobe crackles",
@@ -450,7 +490,7 @@ struct EncounterView: View {
                 } header: {
                     Text("What are you examining?")
                 } footer: {
-                    Text("Leave blank to capture immediately. You can add details after the encounter ends.")
+                    Text("Leave blank to add details after the encounter ends.")
                 }
             }
             .navigationTitle("Exam Finding")
@@ -459,21 +499,144 @@ struct EncounterView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
                         annotationText = ""
+                        capturedPhotoData = nil
                         showAnnotationSheet = false
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Capture") {
+                    Button("Save") {
                         let text = annotationText
+                        let data = capturedPhotoData
                         annotationText = ""
+                        capturedPhotoData = nil
                         showAnnotationSheet = false
-                        Task { await viewModel.captureExamFinding(annotation: text) }
+                        Task {
+                            await viewModel.captureExamFinding(
+                                annotation: text,
+                                preCapturedImage: data
+                            )
+                        }
                     }
                     .fontWeight(.semibold)
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
+    }
+
+    // MARK: - Consent sheet
+
+    /// Pre-encounter consent confirmation.
+    ///
+    /// Shown after the physician selects a glasses device and before recording begins.
+    /// The sheet cannot be swiped away — the physician must either confirm or cancel.
+    /// Consent timestamp is recorded in EncounterSession for audit purposes.
+    private var consentSheet: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        // Disclosure text
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Before You Begin")
+                                .font(.title2.weight(.semibold))
+
+                            Text("""
+                                This encounter will be audio-recorded and processed by an AI system \
+                                (Claude by Anthropic) to assist with clinical documentation. Photos \
+                                captured during the exam will also be analysed.
+                                """)
+                                .foregroundStyle(.secondary)
+
+                            Text("Patient Rights")
+                                .font(.headline)
+                                .padding(.top, 4)
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                Label(
+                                    "The patient has the right to decline AI-assisted documentation at any time.",
+                                    systemImage: "person.crop.circle.badge.checkmark"
+                                )
+                                .font(.subheadline)
+
+                                Label(
+                                    "Audio and images are used solely to generate this clinical note and are not stored after the note is created.",
+                                    systemImage: "lock.shield"
+                                )
+                                .font(.subheadline)
+
+                                Label(
+                                    "The physician remains responsible for reviewing and editing the generated note before it is finalised.",
+                                    systemImage: "stethoscope"
+                                )
+                                .font(.subheadline)
+                            }
+                            .foregroundStyle(.secondary)
+                        }
+
+                        Divider()
+
+                        // Consent checkbox
+                        Button {
+                            consentAcknowledged.toggle()
+                        } label: {
+                            HStack(alignment: .top, spacing: 12) {
+                                Image(systemName: consentAcknowledged
+                                      ? "checkmark.square.fill"
+                                      : "square")
+                                    .font(.title2)
+                                    .foregroundStyle(consentAcknowledged ? .blue : .secondary)
+
+                                Text("The patient has been informed of AI-assisted documentation and has consented to proceed.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.primary)
+                                    .multilineTextAlignment(.leading)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding()
+                }
+
+                Divider()
+
+                // Action buttons
+                VStack(spacing: 10) {
+                    Button {
+                        guard let device = pendingConsentDevice else { return }
+                        let timestamp = Date()
+                        showConsentSheet = false
+                        pendingConsentDevice = nil
+                        consentAcknowledged = false
+                        Task { await viewModel.connect(to: device, consentTimestamp: timestamp) }
+                    } label: {
+                        Text("Begin Encounter")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!consentAcknowledged)
+
+                    Button(role: .cancel) {
+                        showConsentSheet = false
+                        pendingConsentDevice = nil
+                        consentAcknowledged = false
+                    } label: {
+                        Text("Cancel")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.secondary)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
+            }
+            .navigationTitle("Patient Consent")
+            .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled()
+        }
     }
 
     // MARK: - Toolbar

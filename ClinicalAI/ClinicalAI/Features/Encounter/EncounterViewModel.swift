@@ -74,6 +74,15 @@ enum EncounterState: Equatable {
     /// Convenience accessor — true while the LLM call is in flight.
     var isGeneratingNote: Bool { state == .processingNote }
 
+    // MARK: - Audio accumulation
+
+    /// Raw 16-bit PCM bytes accumulated from the glasses mic during the encounter.
+    /// Cleared at the start of each recording; consumed once by transcribeAudio in endEncounter().
+    private var accumulatedAudioData = Data()
+
+    /// Wall-clock time when audio capture began — used to compute duration for logging.
+    private var audioRecordingStart: Date?
+
     // MARK: - Background tasks
 
     private var elapsedTimeTask: Task<Void, Never>?
@@ -137,15 +146,15 @@ enum EncounterState: Equatable {
 
     /// Connects to a specific discovered device, then immediately starts recording.
     ///
-    /// Physicians should not need to call this manually — the View calls it when
-    /// they select a row from the discovered-devices list.
-    func connect(to device: GlassesDevice) async {
+    /// - Parameter consentTimestamp: The moment the patient's consent was confirmed.
+    ///   Stored in the resulting EncounterSession for audit purposes.
+    func connect(to device: GlassesDevice, consentTimestamp: Date? = nil) async {
         errorMessage = nil
         do {
             try await glassesService.connect(to: device)
             connectionStatus = glassesService.connectionStatus
             stopConnectionPolling()
-            await startRecording()
+            await startRecording(consentTimestamp: consentTimestamp)
         } catch {
             state = .idle
             stopConnectionPolling()
@@ -156,45 +165,85 @@ enum EncounterState: Equatable {
 
     // MARK: - Public: encounter actions
 
-    /// Captures an exam finding from the glasses camera and appends it to the session.
+    /// Captures an exam finding and appends it to the session.
     ///
-    /// **This is the single capture entry-point regardless of input source.**
-    /// The on-screen "Capture Exam Finding" button calls this after collecting an
-    /// annotation; hardware button presses call this immediately with an empty annotation.
-    /// Behavior is identical either way — the physician can always annotate findings later.
+    /// **This is the single save entry-point regardless of input source.**
     ///
-    /// - Parameter annotation: Brief description typed by the physician
-    ///   (e.g., "Right lower lobe crackles"). May be empty when triggered by hardware.
-    func captureExamFinding(annotation: String) async {
+    /// - Parameters:
+    ///   - annotation: Brief description typed by the physician. May be empty.
+    ///   - preCapturedImage: Image data already obtained by calling `capturePhotoFromGlasses()`.
+    ///     When nil (hardware-triggered path), the photo is captured here on the spot.
+    func captureExamFinding(annotation: String, preCapturedImage: Data? = nil) async {
         guard state == .recording, var session = currentSession else { return }
 
         let captureOffset = Date().timeIntervalSince(session.startTime)
-        // Capture the photo — tolerate failure (finding is added without an image).
-        let imageData: Data? = try? await glassesService.capturePhoto()
+
+        let imageData: Data?
+        if let preCapturedImage {
+            imageData = preCapturedImage
+        } else {
+            // Hardware-triggered path: capture the photo right now.
+            imageData = try? await glassesService.capturePhoto()
+        }
 
         let finding = ExamFinding(
             id: UUID(),
             timestamp: captureOffset,
             image: imageData,
             annotation: annotation,
-            bodySystem: .general   // TODO: let physician choose body system in the annotation sheet
+            bodySystem: .general
         )
         session.examFindings.append(finding)
         currentSession = session
     }
 
-    /// Ends the active encounter, calls Claude for a SOAP note, and clears raw patient data.
+    /// Triggers the glasses camera and returns the JPEG data.
+    ///
+    /// Call this from the View's "Capture Exam Finding" button BEFORE showing the
+    /// annotation sheet so the physician sees the captured image while annotating.
+    /// The returned Data is then passed to `captureExamFinding(annotation:preCapturedImage:)`.
+    func capturePhotoFromGlasses() async -> Data? {
+        guard state == .recording else { return nil }
+        return try? await glassesService.capturePhoto()
+    }
+
+    /// Ends the active encounter, transcribes accumulated audio, calls Claude for a SOAP note,
+    /// and clears raw patient data.
     ///
     /// On success: `generatedNote` is set and `state` becomes `.complete`.
     /// On LLM failure: `state` reverts to `.recording` so the physician can retry.
     func endEncounter() async {
-        guard state == .recording, let session = currentSession else { return }
+        guard state == .recording, var session = currentSession else { return }
 
         state = .processingNote
         stopElapsedTimer()
+
+        // Measure recording duration before stopping capture.
+        let recordingDuration = audioRecordingStart.map { Int(Date().timeIntervalSince($0)) } ?? 0
         glassesService.stopAudioCapture()
         audioConsumptionTask?.cancel()
         audioConsumptionTask = nil
+        print("ClinicalAI 📝 audio capture stopped — \(recordingDuration) seconds recorded")
+
+        // Transcribe the accumulated PCM audio and store in the session so that
+        // LLMService.generateNote() picks it up via session.fullTranscript.
+        let capturedAudio = accumulatedAudioData
+        accumulatedAudioData = Data()
+        if !capturedAudio.isEmpty {
+            do {
+                let transcript = try await llmService.transcribeAudio(capturedAudio)
+                let wordCount = transcript.split(separator: " ").count
+                print("ClinicalAI 📝 transcription complete — \(wordCount) words")
+                session.audioSegments.append(TimestampedAudio(
+                    timestamp: 0,
+                    durationSeconds: Double(recordingDuration),
+                    transcription: transcript
+                ))
+                currentSession = session
+            } catch {
+                print("ClinicalAI 📝 transcription failed: \(error.localizedDescription) — proceeding without transcript")
+            }
+        }
 
         do {
             let note = try await llmService.generateNote(from: session)
@@ -220,6 +269,8 @@ enum EncounterState: Equatable {
         stopConnectionPolling()
         audioConsumptionTask?.cancel()
         audioConsumptionTask = nil
+        accumulatedAudioData = Data()
+        audioRecordingStart = nil
         connectionStatus = .disconnected
         discoveredDevices = []
         currentSession = nil
@@ -235,31 +286,32 @@ enum EncounterState: Equatable {
 
     // MARK: - Private: recording lifecycle
 
-    private func startRecording() async {
+    private func startRecording(consentTimestamp: Date? = nil) async {
+        // Reset audio accumulation buffer for this new recording.
+        accumulatedAudioData = Data()
+        audioRecordingStart = Date()
+
         let session = EncounterSession(
             id: UUID(),
             startTime: Date(),
             endTime: nil,
             audioSegments: [],
             examFindings: [],
-            status: .recording
+            status: .recording,
+            consentTimestamp: consentTimestamp
         )
         currentSession = session
         elapsedTime = 0
         state = .recording
         startElapsedTimer()
 
-        // Start audio capture and drain the stream in a background task.
-        // TODO: Feed each AudioChunk to SFSpeechRecognizer for real-time transcription.
-        //       When the recogniser returns text, construct a TimestampedAudio and append:
-        //       currentSession?.audioSegments.append(
-        //           TimestampedAudio(timestamp: chunk.timestamp, durationSeconds: ..., transcription: text)
-        //       )
+        // Start audio capture and accumulate raw PCM chunks into accumulatedAudioData.
+        // The buffer is consumed in endEncounter() for transcription.
         if let audioStream = try? await glassesService.startAudioCapture() {
             audioConsumptionTask = Task { [weak self] in
-                for await _ in audioStream {
+                for await chunk in audioStream {
                     guard let self, self.state == .recording else { break }
-                    // Drain the stream to keep the audio pipeline active.
+                    self.accumulatedAudioData.append(chunk.data)
                 }
             }
         }
