@@ -83,6 +83,14 @@ enum EncounterState: Equatable {
     /// Wall-clock time when audio capture began — used to compute duration for logging.
     private var audioRecordingStart: Date?
 
+    // MARK: - Voice consult toggle forwarding
+    //
+    // GlassesService delivers all hardware events to EncounterViewModel via a single
+    // AsyncStream (single-consumer). To forward .voiceConsultToggle events to
+    // VoiceConsultationViewModel without stream-sharing issues, we post a Notification
+    // that any active VoiceConsultationViewModel can subscribe to.
+    // No state is needed here — the post is fire-and-forget.
+
     // MARK: - Background tasks
 
     private var elapsedTimeTask: Task<Void, Never>?
@@ -346,6 +354,11 @@ enum EncounterState: Equatable {
             }
         case .stopRecording:
             await endEncounter()
+        case .voiceConsultToggle:
+            // Forward to any active VoiceConsultationViewModel via NotificationCenter.
+            // VoiceConsultationViewModel subscribes to .voiceConsultToggle using
+            // NotificationCenter.default.notifications(named:) with async/await.
+            NotificationCenter.default.post(name: .voiceConsultToggle, object: nil)
         case .dismiss:
             // Dismiss is purely UI-level; no ViewModel action needed here.
             // EncounterView observes lastHardwareTrigger and can respond to .dismiss

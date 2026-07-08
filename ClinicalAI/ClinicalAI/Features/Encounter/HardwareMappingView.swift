@@ -109,7 +109,7 @@ struct HardwareMappingView: View {
     private var defaultSummaryRows: [String] {
         [
             "• Camera button / Double tap  →  Capture Exam Finding",
-            "• Single tap  →  Start Recording",
+            "• Single tap  →  Voice Consult Toggle (start / stop mic in Voice Consult screen)",
             "• Long press  →  Stop Recording",
             "• Voice command  →  Capture Exam Finding",
         ]

@@ -1,14 +1,15 @@
 # ClinicalAI
 
 ## Current Status (update this each session)
-- Prompts 1-7 COMPLETE + real audio/photo/note-gen wired up
+- Prompts 1-7 COMPLETE + audio/photo/note-gen + voice consult
 - Pre-encounter consent sheet with timestamp added
 - Audio capture fixed: .record + .measurement + allowBluetooth, Float32→Int16 tap
 - SFSpeechRecognizer transcription in LLMService.transcribeAudio()
 - Photo capture now pre-fires before annotation sheet; image shown in sheet
 - Note generation uses real transcript + real images via Claude multimodal API
 - Console logs: 📝 audio capture started/stopped, transcription, photo, note generation
-- Next: first real encounter test end-to-end
+- Voice consultation (Phase 2) complete — hands-free voice Q&A with Claude
+- Next: first real end-to-end encounter test with glasses
 
 ## What this is
 An iOS app that pairs with Meta AI smart glasses to function as an ambient clinical 

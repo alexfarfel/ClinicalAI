@@ -84,7 +84,7 @@ struct EncounterView: View {
             // encounter context (transcript + findings captured so far).
             .navigationDestination(isPresented: $showDiagnosticView) {
                 if let session = viewModel.currentSession {
-                    DiagnosticView(session: session)
+                    VoiceConsultationView(session: session)
                 }
             }
             // ── Reactive responses ────────────────────────────────────────────────
@@ -369,7 +369,7 @@ struct EncounterView: View {
         Button {
             showDiagnosticView = true
         } label: {
-            Label("Consult AI", systemImage: "brain.head.profile")
+            Label("Voice Consult", systemImage: "waveform.and.mic")
                 .font(.headline)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 14)

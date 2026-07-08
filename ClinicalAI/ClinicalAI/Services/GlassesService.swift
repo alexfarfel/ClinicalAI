@@ -181,6 +181,9 @@ enum GlassesAction: String, Codable, Equatable, CaseIterable {
     case startRecording
     case stopRecording
     case dismiss
+    /// Toggles the voice consultation mic — start listening if idle, stop and send if listening.
+    /// Used exclusively by VoiceConsultationViewModel via the voiceConsultToggle notification.
+    case voiceConsultToggle
 
     var displayName: String {
         switch self {
@@ -188,6 +191,7 @@ enum GlassesAction: String, Codable, Equatable, CaseIterable {
         case .startRecording:     return "Start Recording"
         case .stopRecording:      return "Stop Recording"
         case .dismiss:            return "Dismiss"
+        case .voiceConsultToggle: return "Voice Consult Toggle"
         }
     }
 }
@@ -218,7 +222,7 @@ struct HardwareActionMapping: Codable, Equatable {
     static let `default` = HardwareActionMapping(
         cameraButtonPressed:  .captureExamFinding,
         sideDoubleTap:        .captureExamFinding,
-        sideSingleTap:        .startRecording,
+        sideSingleTap:        .voiceConsultToggle,  // single-tap = voice consult push-to-talk
         longPressSide:        .stopRecording,
         voiceCommandDetected: .captureExamFinding
     )
