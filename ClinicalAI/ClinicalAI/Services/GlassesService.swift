@@ -600,32 +600,37 @@ final class GlassesService: GlassesServiceProtocol {
     }
 
     func capturePhoto() async throws -> Data {
+        print("ClinicalAI 📸 capturePhoto() called — connectionStatus: \(connectionStatus), cameraStream is nil: \(cameraStream == nil)")
         guard connectionStatus == .connected, let stream = cameraStream else {
+            print("ClinicalAI 📸 capturePhoto() aborting — not connected or cameraStream is nil (camera stream setup likely failed silently in setupCameraStream).")
             throw GlassesServiceError.notConnected
         }
         guard photoContinuation == nil else {
+            print("ClinicalAI 📸 capturePhoto() aborting — a photo capture is already in progress.")
             throw GlassesServiceError.photoCaptureFailed("A photo capture is already in progress.")
         }
 
         // Bridge the Announcer-style photoDataPublisher to async/await via a continuation.
         // capturePhoto(format:) tells the SDK to capture; the photo arrives on the
         // photoDataListenerToken callback which resolves this continuation.
-        let photoData = try await withCheckedThrowingContinuation { [weak self] continuation in
+        let photoData: Data = try await withCheckedThrowingContinuation { [weak self] (continuation: CheckedContinuation<Data, Error>) in
             guard let self else {
+                print("ClinicalAI 📸 capturePhoto() aborting — self was deallocated before the shutter could be triggered.")
                 continuation.resume(throwing: GlassesServiceError.notConnected)
                 return
             }
             self.photoContinuation = continuation
             // capturePhoto(format:) returns Bool and does NOT throw.
             let triggered = stream.capturePhoto(format: .jpeg)
+            print("ClinicalAI 📸 stream.capturePhoto(format: .jpeg) returned triggered: \(triggered)")
             if !triggered {
                 self.photoContinuation = nil
-                continuation.resume(throwing: GlassesServiceError.photoCaptureFailed(
-                    "capturePhoto(format:) returned false — glasses may not be ready."
-                ))
+                let reason = "capturePhoto(format:) returned false — glasses may not be ready."
+                print("ClinicalAI 📸 capture failed: \(reason)")
+                continuation.resume(throwing: GlassesServiceError.photoCaptureFailed(reason))
             }
         }
-        print("ClinicalAI 📝 photo captured — \(photoData.count) bytes")
+        print("ClinicalAI 📸 photo captured — \(photoData.count) bytes")
         return photoData
     }
 
@@ -663,9 +668,13 @@ final class GlassesService: GlassesServiceProtocol {
         // addStream(config:) returns Stream? and throws DeviceSessionError.
         guard let stream = try session.addStream(config: config) else {
             // No camera capability available on this session — proceed without camera.
+            // cameraStream stays nil, so every future capturePhoto() call will throw
+            // .notConnected — this log is the only signal that will ever explain why.
+            print("ClinicalAI 📸 setupCameraStream: session.addStream(config:) returned nil — no camera capability on this session. cameraStream will remain nil.")
             return
         }
         cameraStream = stream
+        print("ClinicalAI 📸 setupCameraStream: camera stream created successfully")
 
         // ── Live video preview ─────────────────────────────────────────────────────
         // videoFramePublisher is any Announcer<VideoFrame>; subscribe with .listen(_:).
@@ -697,6 +706,7 @@ final class GlassesService: GlassesServiceProtocol {
 
         // stream.start() IS async (unlike session.start() which is synchronous).
         await stream.start()
+        print("ClinicalAI 📸 camera stream started — ready for capturePhoto()")
     }
 
     private func tearDownCameraStream() {

@@ -182,6 +182,7 @@ enum EncounterState: Equatable {
     ///   - preCapturedImage: Image data already obtained by calling `capturePhotoFromGlasses()`.
     ///     When nil (hardware-triggered path), the photo is captured here on the spot.
     func captureExamFinding(annotation: String, preCapturedImage: Data? = nil) async {
+        print("ClinicalAI 📸 captureExamFinding called — glassesService.connectionStatus: \(glassesService.connectionStatus)")
         guard state == .recording, var session = currentSession else { return }
 
         let captureOffset = Date().timeIntervalSince(session.startTime)
@@ -191,7 +192,13 @@ enum EncounterState: Equatable {
             imageData = preCapturedImage
         } else {
             // Hardware-triggered path: capture the photo right now.
-            imageData = try? await glassesService.capturePhoto()
+            do {
+                imageData = try await glassesService.capturePhoto()
+            } catch {
+                print("ClinicalAI 📸 capturePhoto() failed in captureExamFinding: \(error.localizedDescription)")
+                errorMessage = "Photo capture failed: \(error.localizedDescription)"
+                imageData = nil
+            }
         }
 
         let finding = ExamFinding(
@@ -211,8 +218,15 @@ enum EncounterState: Equatable {
     /// annotation sheet so the physician sees the captured image while annotating.
     /// The returned Data is then passed to `captureExamFinding(annotation:preCapturedImage:)`.
     func capturePhotoFromGlasses() async -> Data? {
+        print("ClinicalAI 📸 capturePhotoFromGlasses called — glassesService.connectionStatus: \(glassesService.connectionStatus)")
         guard state == .recording else { return nil }
-        return try? await glassesService.capturePhoto()
+        do {
+            return try await glassesService.capturePhoto()
+        } catch {
+            print("ClinicalAI 📸 capturePhoto() failed in capturePhotoFromGlasses: \(error.localizedDescription)")
+            errorMessage = "Photo capture failed: \(error.localizedDescription)"
+            return nil
+        }
     }
 
     /// Ends the active encounter, transcribes accumulated audio, calls Claude for a SOAP note,
@@ -221,6 +235,7 @@ enum EncounterState: Equatable {
     /// On success: `generatedNote` is set and `state` becomes `.complete`.
     /// On LLM failure: `state` reverts to `.recording` so the physician can retry.
     func endEncounter() async {
+        print("ClinicalAI 📝 endEncounter() called — llmService concrete type: \(type(of: llmService))")
         guard state == .recording, var session = currentSession else { return }
 
         state = .processingNote
@@ -253,6 +268,7 @@ enum EncounterState: Equatable {
             }
         }
 
+        print("ClinicalAI 📝 transcript passed to generateNote(from:): \"\(session.fullTranscript)\"")
         do {
             let note = try await llmService.generateNote(from: session)
 

@@ -24,9 +24,14 @@ import UIKit
 struct EncounterView: View {
 
     /// The ViewModel is owned here (not in a parent) so its lifecycle matches the view.
-    /// GlassesService() is passed explicitly so the real MWDAT SDK is used in production.
+    /// GlassesService() and LLMService() are passed explicitly so the real MWDAT SDK and
+    /// real Claude API are used in production — the ViewModel's init defaults to the Mock
+    /// services, which are for Previews/tests only.
     /// EncounterView is implicitly @MainActor so GlassesService() (also @MainActor) is valid here.
-    @State private var viewModel = EncounterViewModel(glassesService: GlassesService())
+    @State private var viewModel = EncounterViewModel(
+        glassesService: GlassesService(),
+        llmService: LLMService()
+    )
 
     // ── View-only state ───────────────────────────────────────────────────────────
     @State private var showAnnotationSheet = false
