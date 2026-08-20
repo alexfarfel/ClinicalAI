@@ -47,9 +47,16 @@ struct VoiceConsultationView: View {
 
     // MARK: - Init
 
-    init(session: EncounterSession) {
+    /// - Parameters:
+    ///   - session: The completed encounter, for transcript/exam-finding context.
+    ///   - note:    The finalized SOAP note. Voice Consult only launches post-encounter
+    ///              (from NoteView's "Discuss with AI" button), so this is always
+    ///              available — Claude opens the conversation grounded in the actual
+    ///              reviewed assessment and plan, not a live half-blind transcript.
+    init(session: EncounterSession, note: ClinicalNote) {
         _viewModel = State(wrappedValue: VoiceConsultationViewModel(
             session: session,
+            note: note,
             llmService: LLMService()
         ))
     }
@@ -468,7 +475,7 @@ private struct PulseModifier: ViewModifier {
     let sampleSession = EncounterSession(
         id: UUID(),
         startTime: Date().addingTimeInterval(-600),
-        endTime: nil,
+        endTime: Date(),
         audioSegments: [
             TimestampedAudio(
                 timestamp: 0,
@@ -485,10 +492,23 @@ private struct PulseModifier: ViewModifier {
                 bodySystem: .pulmonary
             ),
         ],
-        status: .recording
+        // Post-encounter now — Voice Consult only launches after the note is generated.
+        status: .complete
+    )
+    let sampleNote = ClinicalNote(
+        id: UUID(),
+        encounterSessionId: sampleSession.id,
+        generatedAt: Date(),
+        chiefComplaint: "Productive cough and fever for 3 days",
+        historyOfPresentIllness: "3-day history of productive cough with fever, denies hemoptysis.",
+        physicalExamFindings: "Crackles right lower lobe on auscultation.",
+        assessment: "1. Community-acquired pneumonia, right lower lobe.",
+        plan: "1. Amoxicillin-clavulanate 875/125 mg PO BID × 5 days.\n2. Follow-up 48–72 hours.",
+        rawJSON: "{}",
+        isEdited: false
     )
 
     NavigationStack {
-        VoiceConsultationView(session: sampleSession)
+        VoiceConsultationView(session: sampleSession, note: sampleNote)
     }
 }

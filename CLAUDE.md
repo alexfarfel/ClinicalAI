@@ -4,12 +4,41 @@
 - Prompts 1-7 COMPLETE + audio/photo/note-gen + voice consult
 - Pre-encounter consent sheet with timestamp added
 - Audio capture fixed: .record + .measurement + allowBluetooth, Float32→Int16 tap
-- SFSpeechRecognizer transcription in LLMService.transcribeAudio()
+- SFSpeechRecognizer transcription in LLMService.transcribeAudio(), now CHUNKED
+  (~30s segments — see MWDAT SDK Facts / device-testing fixes below)
 - Photo capture now pre-fires before annotation sheet; image shown in sheet
 - Note generation uses real transcript + real images via Claude multimodal API
-- Console logs: 📝 audio capture started/stopped, transcription, photo, note generation
-- Voice consultation (Phase 2) complete — hands-free voice Q&A with Claude
-- Next: first real end-to-end encounter test with glasses
+- Console logs: 📝 audio capture started/stopped, transcription (per-chunk), photo,
+  note generation, model string printed before every Claude API call
+- Claude model bumped to "claude-sonnet-5" (was stale "claude-sonnet-4-20250514")
+- Voice Consult moved to POST-encounter only — "Discuss with AI" button on NoteView,
+  no longer available during active recording (see device-testing fixes below)
+- Next: first real end-to-end encounter test with glasses, confirm chunked
+  transcription covers a full 300–500s+ encounter and Voice Consult launches cleanly
+  from NoteView
+
+## Device-testing fixes (this session)
+- Model string was stale ("claude-sonnet-4-20250514") in the single shared `model`
+  constant in LLMService — both generateNote() and streamDiagnosticConsultation()
+  read the same constant, so they were never out of sync with each other; the
+  constant itself was just outdated. Now "claude-sonnet-5". Both call sites now
+  print the model string immediately before the API call.
+- SFSpeechRecognizer force-finalizes a single request after ~60s (true for BOTH
+  on-device and server-side recognition, not just on-device) — a 300–500s+ encounter
+  recording was only ever transcribing 0-1 words as a result. Fixed by splitting the
+  PCM audio into ~30s chunks (LLMService.splitPCMIntoChunks), transcribing each with
+  request.taskHint = .dictation, and concatenating. Logs "📝 chunk N transcribed: X words".
+- Voice Consult could be opened mid-encounter while GlassesService's ambient
+  AVAudioSession was still active — AVAudioSession only supports one active
+  configuration at a time, so this could conflict with Voice Consult's own
+  .playAndRecord activation. Fixed by moving Voice Consult to post-encounter only:
+  removed from EncounterView (during recording), added as "Discuss with AI" on
+  NoteView (after endEncounter() → note generated). VoiceConsultationView/ViewModel
+  now require BOTH session and the finalized ClinicalNote; the opening message leads
+  with the note's chief complaint/assessment/plan instead of raw transcript.
+  GlassesService.stopAudioCapture() (which calls setActive(false)) already runs at
+  the top of endEncounter(), well before Voice Consult can ever be reached, so the
+  two AVAudioSession activations can no longer race.
 
 ## What this is
 An iOS app that pairs with Meta AI smart glasses to function as an ambient clinical 
@@ -22,7 +51,7 @@ adds a real-time AI diagnostic partner.
 - Swift 5.9 + SwiftUI (iOS 17 minimum)
 - Meta AI glasses via Meta Wearables Swift SDK (verify current package URL at 
   https://developers.meta.com/)
-- Anthropic Claude API (model: claude-sonnet-4-20250514)
+- Anthropic Claude API (model: claude-sonnet-5)
 - Swift Package Manager for dependencies
 
 ## Project structure
@@ -56,8 +85,9 @@ Services are injected via protocol so they can be swapped for mocks during devel
 4. Physician taps "End Encounter" — app sends transcript + images to Claude API
 5. Claude returns a SOAP note incorporating visual exam findings
 6. Physician reviews, edits, exports to EHR
-7. (Phase 2) During the encounter, "Consult AI" opens a chat interface with real-time 
-   differential diagnoses and testing suggestions
+7. (Phase 2) After the note is generated, "Discuss with AI" on NoteView opens a
+   voice consultation grounded in the finalized note (chief complaint, assessment,
+   plan) — not available during the active encounter (see device-testing fixes)
 
 ## Meta Wearables SDK
 - Package: https://github.com/facebook/meta-wearables-dat-ios
@@ -125,3 +155,9 @@ Services are injected via protocol so they can be swapped for mocks during devel
 
 ## MWDAT SDK Facts
 - Correct imports: import
+- CRITICAL: session.start() returning does NOT mean the 
+  session is ready. Must wait for stateStream() to emit 
+  .started before calling addStream(config:) — otherwise 
+  addStream silently returns nil. Always: start() → 
+  wait for .started via stateStream() → addStream()
+

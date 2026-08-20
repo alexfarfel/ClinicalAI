@@ -87,10 +87,15 @@ final class DiagnosticViewModel {
     /// - Parameters:
     ///   - session:    The EncounterSession currently in progress. Passed to every API call
     ///                 so Claude always has the full patient context.
+    ///   - note:       The finalized SOAP note, when consulting post-encounter. When present,
+    ///                 the opening message leads with the actual generated note (chief
+    ///                 complaint, assessment, plan) instead of raw encounter data. Defaults
+    ///                 to nil for the pre-encounter/mid-encounter case (no note exists yet).
     ///   - llmService: Injected AI service. Defaults to MockLLMService for Xcode Previews
     ///                 and development without a live API key.
     init(
         session: EncounterSession,
+        note: ClinicalNote? = nil,
         llmService: any LLMServiceProtocol = MockLLMService()
     ) {
         self.session    = session
@@ -100,7 +105,7 @@ final class DiagnosticViewModel {
         // No API call is needed here — the summary is assembled from the session struct.
         messages = [DiagnosticChatMessage(
             role: "assistant",
-            content: buildOpeningMessage(for: session)
+            content: buildOpeningMessage(for: session, note: note)
         )]
     }
 
@@ -158,18 +163,23 @@ final class DiagnosticViewModel {
 
     // MARK: - Private helpers
 
-    /// Builds the opening auto-message from the session's transcript and exam findings.
+    /// Builds the opening auto-message. When `note` is provided (post-encounter), leads
+    /// with the actual generated note (chief complaint, assessment, plan) rather than raw
+    /// encounter data — the physician has already reviewed the note by that point, so that
+    /// reviewed content is what Claude should be discussing. Falls back to the original
+    /// duration/transcript-only summary when no note exists yet (pre/mid-encounter).
     ///
     /// This message is displayed as the first "assistant" bubble when DiagnosticView opens.
-    /// It gives the physician immediate visibility into what patient data Claude will
-    /// use when answering questions, and ends with a starter diagnostic question.
-    ///
-    /// No API call is made — the summary is constructed entirely from the session struct.
-    private func buildOpeningMessage(for session: EncounterSession) -> String {
+    /// No API call is made — the summary is constructed entirely from local data.
+    private func buildOpeningMessage(for session: EncounterSession, note: ClinicalNote?) -> String {
         var parts: [String] = []
 
         // --- Encounter context header ---
-        if let duration = session.durationSeconds {
+        if let note {
+            parts.append("I have the completed clinical note. Chief complaint: \(note.chiefComplaint)")
+            if !note.assessment.isEmpty { parts.append("Assessment: \(note.assessment)") }
+            if !note.plan.isEmpty { parts.append("Plan: \(note.plan)") }
+        } else if let duration = session.durationSeconds {
             let mins = Int(duration) / 60
             let secs = Int(duration) % 60
             parts.append("Encounter duration: \(mins)m \(secs)s")
@@ -200,7 +210,11 @@ final class DiagnosticViewModel {
         }
 
         // --- Opening question ---
-        parts.append("Based on this presentation, what are your primary diagnostic considerations?")
+        parts.append(
+            note != nil
+                ? "What would you like to discuss about the assessment and plan?"
+                : "Based on this presentation, what are your primary diagnostic considerations?"
+        )
 
         return parts.joined(separator: "\n\n")
     }

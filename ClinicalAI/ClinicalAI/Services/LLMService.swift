@@ -210,10 +210,14 @@ protocol LLMServiceProtocol {
     /// - Returns: A throwing async stream of text tokens (individual words or sub-word pieces).
     func streamDiagnosticConsultation(for session: EncounterSession, question: String) -> AsyncThrowingStream<String, Error>
 
-    /// Transcribes raw 16 kHz mono 16-bit PCM audio using on-device SFSpeechRecognizer.
+    /// Transcribes raw 16 kHz mono 16-bit PCM audio using SFSpeechRecognizer.
     ///
-    /// The audio is written to a temporary WAV file (WAV header prepended to the raw PCM),
-    /// fed to SFSpeechRecognizer, and the temp file is deleted immediately after.
+    /// Internally splits the audio into ~30 s chunks before transcribing — SFSpeechRecognizer
+    /// force-finalizes any single request after roughly 60 seconds, so a full clinical
+    /// encounter (300–500+ s) must be chunked or only the first portion is ever transcribed.
+    /// Each chunk is written to its own temporary WAV file (WAV header prepended to the raw
+    /// PCM), fed to SFSpeechRecognizer sequentially, and the temp file is deleted immediately
+    /// after. The per-chunk transcripts are concatenated in order.
     ///
     /// - Parameter audioData: Raw 16-bit little-endian PCM bytes at 16 kHz, mono.
     ///   This is the format produced by the AVAudioEngine tap in GlassesService.
@@ -234,7 +238,13 @@ final class LLMService: LLMServiceProtocol {
     // MARK: Constants
 
     /// The Claude model to use. Pin to a specific version so API changes don't break parsing.
-    private let model = "claude-sonnet-4-20250514"
+    ///
+    /// Single shared constant — read by BOTH generateNote() and streamDiagnosticConsultation(),
+    /// so there is only ever one place to update when Anthropic ships a new model. (A prior
+    /// "Sonnet 4" deprecation error traced back to this string; both call sites were already
+    /// wired to this same constant, so there was never a risk of one being updated and not
+    /// the other — the error was simply this constant being stale everywhere at once.)
+    private let model = "claude-sonnet-5"
 
     /// Maximum tokens in Claude's response for note generation.
     /// SOAP notes are typically 300–600 words; 2048 tokens is generous headroom.
@@ -288,6 +298,7 @@ final class LLMService: LLMServiceProtocol {
         )
         let urlRequest = try buildURLRequest(path: "messages", apiKey: apiKey, body: requestBody)
 
+        print("ClinicalAI 📝 generateNote() calling Claude API with model: \(model)")
         let (data, response) = try await urlSession.data(for: urlRequest)
 
         guard let http = response as? HTTPURLResponse else {
@@ -307,6 +318,20 @@ final class LLMService: LLMServiceProtocol {
         print("ClinicalAI 📝 note generation complete")
         return note
     }
+
+    /// Number of raw PCM bytes per second at 16 kHz / 16-bit / mono: 16,000 × 2 × 1.
+    /// Used to convert chunk duration (seconds) into a byte offset for splitting.
+    private let pcmBytesPerSecond = 32_000
+
+    /// Target length of each transcription chunk, in seconds.
+    ///
+    /// SFSpeechRecognizer has a roughly 60-second practical limit per single request
+    /// before Apple force-finalizes recognition (true for both on-device AND server-side
+    /// recognition — it is not just an on-device restriction). A single clinical encounter
+    /// can run 300–500+ seconds, so without chunking only the first ~60 s (often less) is
+    /// ever transcribed and everything after is silently dropped. 30 s keeps every chunk
+    /// safely under that ceiling.
+    private let transcriptionChunkSeconds = 30
 
     func transcribeAudio(_ audioData: Data) async throws -> String {
         guard !audioData.isEmpty else {
@@ -333,8 +358,36 @@ final class LLMService: LLMServiceProtocol {
             )
         }
 
+        // Split the full recording into ~30 s chunks and transcribe each sequentially,
+        // then concatenate — see transcriptionChunkSeconds for why this is required.
+        let chunks = splitPCMIntoChunks(audioData, chunkDurationSeconds: transcriptionChunkSeconds)
+        let approxSeconds = audioData.count / pcmBytesPerSecond
+        print("ClinicalAI 📝 transcribeAudio: \(audioData.count) bytes (~\(approxSeconds)s) split into \(chunks.count) chunk(s) of ~\(transcriptionChunkSeconds)s")
+
+        var transcripts: [String] = []
+        for (index, chunkPCM) in chunks.enumerated() {
+            do {
+                let chunkTranscript = try await transcribeChunk(chunkPCM, recognizer: recognizer)
+                let wordCount = chunkTranscript.split(separator: " ").count
+                print("ClinicalAI 📝 chunk \(index + 1) transcribed: \(wordCount) words")
+                if !chunkTranscript.isEmpty {
+                    transcripts.append(chunkTranscript)
+                }
+            } catch {
+                // Don't let one bad chunk (e.g. a silent stretch the recognizer rejects)
+                // discard the rest of a 5+ minute encounter — log and keep going.
+                print("ClinicalAI 📝 chunk \(index + 1) transcription failed: \(error.localizedDescription) — skipping this chunk, continuing with the rest.")
+            }
+        }
+
+        return transcripts.joined(separator: " ")
+    }
+
+    /// Transcribes a single PCM chunk (already sized to stay under SFSpeechRecognizer's
+    /// practical per-request limit) via SFSpeechURLRecognitionRequest.
+    private func transcribeChunk(_ pcmData: Data, recognizer: SFSpeechRecognizer) async throws -> String {
         // Write the PCM bytes to a temporary WAV file so SFSpeechURLRecognitionRequest can read it.
-        let wavData = buildWAVData(from: audioData)
+        let wavData = buildWAVData(from: pcmData)
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString + ".wav")
         try wavData.write(to: tempURL)
@@ -344,6 +397,10 @@ final class LLMService: LLMServiceProtocol {
         request.shouldReportPartialResults = false
         // Allow server-side recognition for better medical vocabulary accuracy.
         request.requiresOnDeviceRecognition = false
+        // .dictation (not .unspecified/.search/.confirmation) tells the recognizer this is
+        // free-form extended speech rather than a short command — the correct hint for
+        // 30-second clinical-encounter chunks, not a "Hey Siri"-style short utterance.
+        request.taskHint = .dictation
 
         return try await withCheckedThrowingContinuation { continuation in
             var didResume = false
@@ -358,6 +415,26 @@ final class LLMService: LLMServiceProtocol {
                 }
             }
         }
+    }
+
+    /// Splits raw 16-bit mono PCM data into sequential chunks of approximately
+    /// `chunkDurationSeconds` each, aligned to 2-byte sample boundaries so no sample is split.
+    private func splitPCMIntoChunks(_ pcmData: Data, chunkDurationSeconds: Int) -> [Data] {
+        var chunkByteSize = pcmBytesPerSecond * chunkDurationSeconds
+        chunkByteSize -= chunkByteSize % 2  // align to whole 16-bit samples
+
+        guard chunkByteSize > 0, pcmData.count > chunkByteSize else {
+            return [pcmData]
+        }
+
+        var chunks: [Data] = []
+        var offset = pcmData.startIndex
+        while offset < pcmData.endIndex {
+            let end = min(offset + chunkByteSize, pcmData.endIndex)
+            chunks.append(pcmData.subdata(in: offset..<end))
+            offset = end
+        }
+        return chunks
     }
 
     /// Builds a 16-bit mono PCM WAV file by prepending the 44-byte RIFF header to raw PCM bytes.
@@ -417,6 +494,7 @@ final class LLMService: LLMServiceProtocol {
                     )
                     let urlRequest = try self.buildURLRequest(path: "messages", apiKey: apiKey, body: requestBody)
 
+                    print("ClinicalAI 📝 streamDiagnosticConsultation() calling Claude API with model: \(self.model)")
                     let (bytes, response) = try await self.urlSession.bytes(for: urlRequest)
                     guard let http = response as? HTTPURLResponse else {
                         throw LLMServiceError.invalidResponse

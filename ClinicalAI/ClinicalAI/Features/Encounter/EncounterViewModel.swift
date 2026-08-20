@@ -242,6 +242,11 @@ enum EncounterState: Equatable {
         stopElapsedTimer()
 
         // Measure recording duration before stopping capture.
+        // stopAudioCapture() deactivates the ambient AVAudioSession (setActive(false)) —
+        // this must happen here, before transcription/note generation, so that by the time
+        // the physician can reach Voice Consult (post-encounter, from NoteView), the
+        // ambient session is guaranteed long since released and Voice Consult's own
+        // .playAndRecord session activation can never race it.
         let recordingDuration = audioRecordingStart.map { Int(Date().timeIntervalSince($0)) } ?? 0
         glassesService.stopAudioCapture()
         audioConsumptionTask?.cancel()

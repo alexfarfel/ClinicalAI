@@ -605,13 +605,21 @@ final class GlassesService: GlassesServiceProtocol {
         return stream
     }
 
+    /// Stops ambient audio capture and fully deactivates AVAudioSession.
+    ///
+    /// AVAudioSession supports only one active category configuration at a time. This
+    /// method's `setActive(false)` call is why EncounterViewModel.endEncounter() calls
+    /// this BEFORE transcription/note generation begin — by the time Voice Consult can
+    /// activate its own `.playAndRecord` session (post-encounter, from NoteView), this
+    /// deactivation happened seconds/minutes earlier, with no chance of the two sessions
+    /// racing for the same audio hardware.
     func stopAudioCapture() {
         audioEngine?.inputNode.removeTap(onBus: 0)
         audioEngine?.stop()
         audioEngine = nil
         audioContinuation?.finish()
         audioContinuation = nil
-        // Release the Bluetooth audio route so other apps can use it.
+        // Release the Bluetooth audio route so other apps (and Voice Consult, later) can use it.
         try? AVAudioSession.sharedInstance().setActive(
             false, options: .notifyOthersOnDeactivation
         )
