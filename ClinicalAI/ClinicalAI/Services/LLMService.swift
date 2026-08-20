@@ -199,16 +199,26 @@ protocol LLMServiceProtocol {
     ///
     /// Example use in a ViewModel:
     /// ```swift
-    /// for try await token in llmService.streamDiagnosticConsultation(for: session, question: text) {
+    /// for try await token in llmService.streamDiagnosticConsultation(for: session, note: note, question: text) {
     ///     responseBuffer += token
     /// }
     /// ```
     ///
     /// - Parameters:
-    ///   - session: The active encounter, used to provide clinical context to Claude.
+    ///   - session: The active/completed encounter, used to provide transcript and exam-
+    ///     finding context to Claude.
+    ///   - note: The finalized SOAP note, when consulting post-encounter. Included in the
+    ///     prompt on EVERY call (not just an opening message) so Claude can discuss the
+    ///     actual chief complaint, assessment, and plan throughout the WHOLE conversation —
+    ///     not just answer the first question with that context and go blind afterward.
+    ///     Pass `nil` for pre-encounter/mid-encounter consultations where no note exists yet.
     ///   - question: The physician's specific question or concern.
     /// - Returns: A throwing async stream of text tokens (individual words or sub-word pieces).
-    func streamDiagnosticConsultation(for session: EncounterSession, question: String) -> AsyncThrowingStream<String, Error>
+    func streamDiagnosticConsultation(
+        for session: EncounterSession,
+        note: ClinicalNote?,
+        question: String
+    ) -> AsyncThrowingStream<String, Error>
 
     /// Transcribes raw 16 kHz mono 16-bit PCM audio using SFSpeechRecognizer.
     ///
@@ -264,10 +274,20 @@ final class LLMService: LLMServiceProtocol {
         """
 
     /// System prompt for the real-time diagnostic consultation chat (Phase 2).
+    ///
+    /// The finalized note's chief complaint/assessment/plan (when consulting
+    /// post-encounter) is per-encounter data, so it travels in the dynamic user message
+    /// built by buildDiagnosticUserMessage() on every turn — not here. This static prompt
+    /// just tells Claude, once, how to treat that note section when it's present.
     private let diagnosticSystemPrompt = """
-        You are an AI diagnostic partner assisting a physician during a clinical encounter. \
-        Provide differential diagnoses with likelihood assessments, suggest targeted exam \
-        maneuvers, and recommend diagnostic tests with rationale. Be concise and clinically focused.
+        You are an AI diagnostic partner assisting a physician, either during a clinical \
+        encounter or afterward while discussing a finalized SOAP note. When the user \
+        message includes a "Finalized clinical note" section (chief complaint, \
+        assessment, plan), treat it as the physician's own reviewed conclusions and \
+        discuss it directly — don't re-derive a fresh differential from scratch. \
+        Otherwise, provide differential diagnoses with likelihood assessments, suggest \
+        targeted exam maneuvers, and recommend diagnostic tests with rationale. Be \
+        concise and clinically focused.
         """
 
     // MARK: Shared infrastructure
@@ -477,14 +497,30 @@ final class LLMService: LLMServiceProtocol {
         return wav
     }
 
-    func streamDiagnosticConsultation(for encounterSession: EncounterSession, question: String) -> AsyncThrowingStream<String, Error> {
+    func streamDiagnosticConsultation(
+        for encounterSession: EncounterSession,
+        note: ClinicalNote?,
+        question: String
+    ) -> AsyncThrowingStream<String, Error> {
         // The closure captures the request-building work so it runs only when the stream
         // is first iterated, not at call time. This avoids blocking the caller.
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     let apiKey = try self.loadAPIKey()
-                    let userMessage = self.buildDiagnosticUserMessage(for: encounterSession, question: question)
+                    let userMessage = self.buildDiagnosticUserMessage(for: encounterSession, note: note, question: question)
+
+                    // Confirm the note's assessment/plan text is actually present in THIS
+                    // turn's prompt — runs on every call (turn 1, follow-ups, everything
+                    // after), not just when the opening message is first displayed locally.
+                    if let note, !note.assessment.isEmpty, !note.plan.isEmpty {
+                        let assessmentIncluded = userMessage.contains(note.assessment)
+                        let planIncluded = userMessage.contains(note.plan)
+                        print("ClinicalAI 📝 streamDiagnosticConsultation() turn includes note context — assessment in prompt: \(assessmentIncluded), plan in prompt: \(planIncluded)")
+                    } else {
+                        print("ClinicalAI 📝 streamDiagnosticConsultation() turn has no note context (pre/mid-encounter call, or note has empty fields)")
+                    }
+
                     let requestBody = AnthropicRequest(
                         model: self.model,
                         maxTokens: self.diagnosticMaxTokens,
@@ -585,8 +621,26 @@ final class LLMService: LLMServiceProtocol {
     /// Builds the text-only user message for a diagnostic consultation.
     ///
     /// No images are sent here — this endpoint is optimised for real-time latency.
-    private func buildDiagnosticUserMessage(for session: EncounterSession, question: String) -> String {
+    ///
+    /// When `note` is present (post-encounter consultations), its chief complaint,
+    /// assessment, and plan are included FIRST, on every call — not only when building
+    /// the locally-displayed opening message. Without this, Claude would answer the first
+    /// question with the note in view (because the opening message shows it on-screen)
+    /// but every actual API call would still only carry session.fullTranscript + exam
+    /// findings, making follow-up answers blind to the assessment/plan the physician is
+    /// actually trying to discuss.
+    private func buildDiagnosticUserMessage(for session: EncounterSession, note: ClinicalNote?, question: String) -> String {
         var parts: [String] = []
+
+        if let note {
+            parts.append("Finalized clinical note — Chief complaint: \(note.chiefComplaint)")
+            if !note.assessment.isEmpty {
+                parts.append("Assessment:\n\(note.assessment)")
+            }
+            if !note.plan.isEmpty {
+                parts.append("Plan:\n\(note.plan)")
+            }
+        }
 
         if !session.fullTranscript.isEmpty {
             parts.append("Current encounter transcript:\n\(session.fullTranscript)")
@@ -802,7 +856,20 @@ class MockLLMService: LLMServiceProtocol {
         return "Patient presents with productive cough, fever of 38.9 degrees Celsius, and right-sided pleuritic chest pain for three days. He denies hemoptysis. He is a former smoker, quit eight years ago. On exam, decreased breath sounds at the right lower lobe with crackles."
     }
 
-    func streamDiagnosticConsultation(for session: EncounterSession, question: String) -> AsyncThrowingStream<String, Error> {
+    func streamDiagnosticConsultation(
+        for session: EncounterSession,
+        note: ClinicalNote?,
+        question: String
+    ) -> AsyncThrowingStream<String, Error> {
+        // Mirror the live implementation's confirmation log so console output looks the
+        // same in Previews/tests as it does against the real API — every turn, not just
+        // the first, should show whether note context (assessment/plan) is included.
+        if let note, !note.assessment.isEmpty, !note.plan.isEmpty {
+            print("ClinicalAI 📝 [Mock] streamDiagnosticConsultation() turn includes note context — assessment present: true, plan present: true")
+        } else {
+            print("ClinicalAI 📝 [Mock] streamDiagnosticConsultation() turn has no note context (pre/mid-encounter call, or note has empty fields)")
+        }
+
         // Realistic diagnostic response streamed word-by-word to exercise the streaming UI.
         let fullResponse = """
             Based on the clinical presentation — productive cough, fever, pleuritic chest pain, \

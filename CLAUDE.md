@@ -13,9 +13,24 @@
 - Claude model bumped to "claude-sonnet-5" (was stale "claude-sonnet-4-20250514")
 - Voice Consult moved to POST-encounter only — "Discuss with AI" button on NoteView,
   no longer available during active recording (see device-testing fixes below)
+- Voice Consult now passes the finalized note on EVERY conversation turn (not just the
+  opening message) — see device-testing fixes below
 - Next: first real end-to-end encounter test with glasses, confirm chunked
   transcription covers a full 300–500s+ encounter and Voice Consult launches cleanly
-  from NoteView
+  from NoteView, and confirm follow-up Voice Consult questions get note-grounded answers
+
+## Device-testing fixes (later session — commit that followed bf2a072)
+- Closed the scope gap flagged in commit bf2a072: the note's chief complaint/assessment/
+  plan was only ever in the LOCALLY-DISPLAYED opening message, never in the actual
+  Claude API prompt on follow-up turns. `LLMServiceProtocol.streamDiagnosticConsultation`
+  now takes a `note: ClinicalNote?` parameter (alongside `session` and `question`);
+  `buildDiagnosticUserMessage()` prepends the note's chief complaint/assessment/plan to
+  the user message on EVERY call, not just the first. `VoiceConsultationViewModel` (live)
+  and `DiagnosticViewModel` (unused sibling) both now pass their stored `note` through on
+  every `sendMessage()`/`sendToClaud()` call. `diagnosticSystemPrompt` also updated to
+  tell Claude how to treat a "Finalized clinical note" section when present. Both
+  LLMService and MockLLMService print whether assessment/plan text is actually present
+  in each turn's prompt — confirms it isn't just a turn-one artifact.
 
 ## Device-testing fixes (this session)
 - Model string was stale ("claude-sonnet-4-20250514") in the single shared `model`

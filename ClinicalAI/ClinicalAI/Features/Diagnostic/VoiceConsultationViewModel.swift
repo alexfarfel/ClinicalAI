@@ -429,8 +429,12 @@ final class VoiceConsultationViewModel {
         streamingTask = Task { [weak self] in
             guard let self else { return }
             do {
+                // Pass `note` on every turn (not just the opening message) so Claude
+                // stays grounded in the actual chief complaint/assessment/plan for the
+                // whole conversation, not just the first exchange.
                 let stream = llmService.streamDiagnosticConsultation(
                     for: session,
+                    note: note,
                     question: question
                 )
                 for try await token in stream {

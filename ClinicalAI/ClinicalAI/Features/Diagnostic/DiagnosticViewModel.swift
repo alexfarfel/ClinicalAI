@@ -50,6 +50,12 @@ final class DiagnosticViewModel {
     /// The encounter session providing patient context for every API call.
     private let session: EncounterSession
 
+    /// The finalized SOAP note, when consulting post-encounter. Nil for pre/mid-encounter
+    /// consultations where no note exists yet. Passed to the LLM service on EVERY
+    /// sendMessage() call — not just used to build the opening message — so Claude stays
+    /// grounded in the actual assessment/plan for the whole conversation.
+    private let note: ClinicalNote?
+
     /// The AI service used for streaming diagnostic consultations.
     private let llmService: any LLMServiceProtocol
 
@@ -99,6 +105,7 @@ final class DiagnosticViewModel {
         llmService: any LLMServiceProtocol = MockLLMService()
     ) {
         self.session    = session
+        self.note       = note
         self.llmService = llmService
 
         // Seed the conversation with a locally-generated encounter summary.
@@ -131,10 +138,13 @@ final class DiagnosticViewModel {
         streamingText = ""
 
         do {
-            // Every call receives the full EncounterSession so Claude has the patient
-            // context (transcript, exam findings) prepended to the system prompt.
+            // Every call receives the full EncounterSession (transcript, exam findings)
+            // AND the finalized note when one exists — not just on the first turn — so
+            // Claude has the full patient context on every question, not only whichever
+            // turn happened to be first.
             let stream = llmService.streamDiagnosticConsultation(
                 for: session,
+                note: note,
                 question: trimmed
             )
             for try await token in stream {
