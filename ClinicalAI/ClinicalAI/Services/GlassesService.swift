@@ -22,6 +22,12 @@
 // • DeviceSession.stateStream() → AsyncStream<DeviceSessionState>
 //   DeviceSessionState cases: .idle .starting .started .paused .stopping .stopped
 // • DeviceSession.addStream(config:) throws(DeviceSessionError) → Stream?
+//   IMPORTANT: succeeds only once the session has reached .started. start() is
+//   synchronous but only kicks off the BLE handshake — .started arrives later via
+//   stateStream(). Calling addStream() before that returns nil ("no camera capability
+//   on this session"). createSession() has NO capabilities/streamTypes parameter —
+//   capabilities are always attached after the fact via addStream/addCamera, once
+//   .started is confirmed. See waitForSessionStarted() and connect(to:) below.
 // • Stream.start()           async, non-throwing
 // • Stream.stop()            async, non-throwing
 // • Stream.capturePhoto(format:) → Bool   @discardableResult — NOT throwing
@@ -506,8 +512,22 @@ final class GlassesService: GlassesServiceProtocol {
             }
             deviceSession = session
 
-            // Observe session state so we can mirror it to connectionStatus.
-            // Start the listener BEFORE calling session.start() so no events are missed.
+            // session.start() is SYNCHRONOUS (throws DeviceSessionError), not async —
+            // but it only *initiates* the BLE handshake. The session does not actually
+            // reach .started until the device confirms it, which arrives asynchronously
+            // via stateStream(). addStream(config:) requires the session to already be
+            // in .started — calling it any earlier returns nil ("no camera capability on
+            // this session"). There is no capabilities/streamTypes parameter on
+            // createSession() itself; per Meta's docs, capabilities are only attached
+            // after the session is confirmed started. See:
+            // https://wearables.developer.meta.com/llms.txt?full=true
+            try session.start()
+
+            // Block here until the session is CONFIRMED .started (or bail out on
+            // .stopped / a timeout) before touching addStream(config:).
+            try await waitForSessionStarted(session)
+
+            // Now observe ongoing state changes (pause/stop) for the life of the session.
             sessionStateTask?.cancel()
             sessionStateTask = Task { [weak self] in
                 for await state in session.stateStream() {
@@ -525,10 +545,8 @@ final class GlassesService: GlassesServiceProtocol {
                 }
             }
 
-            // session.start() is SYNCHRONOUS (throws DeviceSessionError), not async.
-            try session.start()
-
-            // Attach the camera stream for live preview and photo capture.
+            // Attach the camera stream for live preview and photo capture. Safe now —
+            // the session is confirmed .started.
             try await setupCameraStream(on: session)
 
             // Belt-and-suspenders: also set status here in case stateStream fires late.
@@ -651,6 +669,50 @@ final class GlassesService: GlassesServiceProtocol {
         try await wearables.startUnregistration()
     }
 
+    // MARK: - Private: session lifecycle
+
+    /// Suspends until `session.stateStream()` reports `.started`, throws if the session
+    /// reaches `.stopped` first (handshake failed), or throws after `timeoutSeconds`.
+    ///
+    /// Why this exists: `DeviceSession.start()` is synchronous but only *kicks off* the
+    /// BLE handshake — per Meta's docs (https://wearables.developer.meta.com/llms.txt?full=true),
+    /// `addStream(config:)`/`addCamera(config:)` only succeed once the session has
+    /// actually reached `.started`, which is reported asynchronously via `stateStream()`.
+    /// Calling `addStream` any earlier silently returns nil. This mirrors the SDK's own
+    /// documented pattern:
+    ///   try session.start()
+    ///   for await state in session.stateStream() { if state == .started { break } }
+    private func waitForSessionStarted(
+        _ session: DeviceSession,
+        timeoutSeconds: UInt64 = 10
+    ) async throws {
+        print("ClinicalAI 🔌 waitForSessionStarted: waiting for .started…")
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for await state in session.stateStream() {
+                    print("ClinicalAI 🔌 waitForSessionStarted observed state: \(state)")
+                    switch state {
+                    case .started:
+                        return
+                    case .stopped:
+                        throw GlassesServiceError.connectionTimeout
+                    default:
+                        continue
+                    }
+                }
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(timeoutSeconds))
+                print("ClinicalAI 🔌 waitForSessionStarted: timed out after \(timeoutSeconds)s")
+                throw GlassesServiceError.connectionTimeout
+            }
+            // Whichever finishes first wins: .started (success), .stopped, or timeout.
+            try await group.next()
+            group.cancelAll()
+        }
+        print("ClinicalAI 🔌 waitForSessionStarted: session confirmed .started")
+    }
+
     // MARK: - Private: camera stream
 
     private func setupCameraStream(on session: DeviceSession) async throws {
@@ -665,12 +727,15 @@ final class GlassesService: GlassesServiceProtocol {
             frameRate: 15
         )
 
-        // addStream(config:) returns Stream? and throws DeviceSessionError.
+        // addStream(config:) returns Stream? and throws DeviceSessionError. By the time we
+        // get here the caller (connect(to:)) has already awaited waitForSessionStarted(),
+        // so the session is confirmed .started — the precondition the docs describe for
+        // addStream to succeed. A nil result at this point means the *device itself* has
+        // no camera capability (not a timing issue), so we proceed without camera.
+        // cameraStream stays nil, so every future capturePhoto() call will throw
+        // .notConnected — this log is the only signal that will ever explain why.
         guard let stream = try session.addStream(config: config) else {
-            // No camera capability available on this session — proceed without camera.
-            // cameraStream stays nil, so every future capturePhoto() call will throw
-            // .notConnected — this log is the only signal that will ever explain why.
-            print("ClinicalAI 📸 setupCameraStream: session.addStream(config:) returned nil — no camera capability on this session. cameraStream will remain nil.")
+            print("ClinicalAI 📸 setupCameraStream: session.addStream(config:) returned nil even though the session is .started — this device has no camera capability. cameraStream will remain nil.")
             return
         }
         cameraStream = stream
