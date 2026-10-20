@@ -51,7 +51,7 @@
 	<key>NSMicrophoneUsageDescription</key>
 	<string>ClinicalAI records audio through your glasses microphone during patient encounters to generate clinical documentation.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>ClinicalAI transcribes the encounter audio on-device to generate clinical documentation — audio is never sent to a third-party speech service.</string>
+	<string>ClinicalAI converts encounter audio to text to generate clinical documentation. Speech may be processed by Apple to produce transcripts.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

@@ -551,12 +551,11 @@ struct EncounterView: View {
                                 .font(.title2.weight(.semibold))
 
                             Text("""
-                                This encounter will be audio-recorded. The glasses camera also \
-                                streams continuous video the entire time they are connected — \
-                                not only at the moment a photo is captured — so the physician can \
-                                capture a still exam finding on demand. Audio and any captured \
-                                exam photos are processed by an AI system (Claude by Anthropic) \
-                                to assist with clinical documentation.
+                                While recording, the glasses stream continuous video, not just \
+                                photos taken on demand, and the encounter audio is recorded and \
+                                transcribed to text. The transcript and any captured exam photos \
+                                are sent to an AI system (Claude by Anthropic) to help write the \
+                                clinical note.
                                 """)
                                 .foregroundStyle(.secondary)
 
