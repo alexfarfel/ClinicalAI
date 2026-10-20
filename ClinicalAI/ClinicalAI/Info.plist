@@ -27,6 +27,8 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>fb-viewapp</string>
@@ -36,9 +38,9 @@
 		<key>AppLinkURLScheme</key>
 		<string>com.farfelmed.ClinicalAI://</string>
 		<key>ClientToken</key>
-		<string>AR|4755280994792511|84dcd903054d2e0008d1fe6cf3fac9ad</string>
+		<string>$(CLIENT_TOKEN)</string>
 		<key>MetaAppID</key>
-		<string>4755280994792511</string>
+		<string>$(META_APP_ID)</string>
 		<key>TeamID</key>
 		<string>F74TQ3S46Y</string>
 	</dict>
