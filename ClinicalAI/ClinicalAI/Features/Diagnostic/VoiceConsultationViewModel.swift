@@ -88,7 +88,17 @@ final class VoiceConsultationViewModel {
     // MARK: - Dependencies
 
     private let session: EncounterSession
+    /// The finalized SOAP note this consultation is grounded in. Voice Consult only ever
+    /// launches post-encounter (from NoteView's "Discuss with AI" button), so a note is
+    /// always available by construction — this is why it is non-optional.
+    private let note: ClinicalNote
     private let llmService: any LLMServiceProtocol
+
+    /// Demo Mode only: scripted (question, answer) turns. When non-nil, `toggleListening()`
+    /// drives a fully scripted interaction instead of real microphone capture — no
+    /// SFSpeechRecognizer, no network call, no API key. See `handleDemoToggle(_:)`.
+    private let demoScript: [(question: String, answer: String)]?
+    private var demoScriptIndex = 0
 
     // MARK: - Observable state (read by VoiceConsultationView)
 
@@ -150,14 +160,21 @@ final class VoiceConsultationViewModel {
     /// Subscribes to Notification.Name.voiceConsultToggle for glasses side-tap events.
     ///
     /// - Parameters:
-    ///   - session:    The active encounter. Passed to every Claude call as patient context.
+    ///   - session:    The completed encounter. Passed to every Claude call as patient context.
+    ///   - note:       The finalized (physician-reviewed) SOAP note. Drives the opening
+    ///                 message so Claude discusses the actual assessment and plan rather
+    ///                 than re-deriving them from the raw transcript.
     ///   - llmService: Defaults to MockLLMService for Previews; pass LLMService() from the View.
     init(
         session: EncounterSession,
-        llmService: any LLMServiceProtocol = MockLLMService()
+        note: ClinicalNote,
+        llmService: any LLMServiceProtocol = MockLLMService(),
+        demoScript: [(question: String, answer: String)]? = nil
     ) {
         self.session    = session
+        self.note       = note
         self.llmService = llmService
+        self.demoScript = demoScript
 
         // Wire the AVSpeechSynthesizer delegate shim so we know when utterances finish.
         synthesizer.delegate = synthDelegate
@@ -166,7 +183,7 @@ final class VoiceConsultationViewModel {
         }
 
         // Seed history with a locally-assembled context message.
-        messages = [VoiceConsultMessage(role: "assistant", text: buildOpeningMessage(for: session))]
+        messages = [VoiceConsultMessage(role: "assistant", text: buildOpeningMessage(for: session, note: note))]
 
         // Subscribe to glasses push-to-talk events forwarded via NotificationCenter.
         notificationTask = Task { [weak self] in
@@ -240,12 +257,85 @@ final class VoiceConsultationViewModel {
     /// Toggles the mic: idle → start listening; listening → stop and send; speaking → interrupt.
     ///
     /// Called by both the on-screen mic button and the glasses side-tap notification.
+    /// Demo Mode (`demoScript != nil`) routes through `handleDemoToggle(_:)` instead —
+    /// no real microphone, no SFSpeechRecognizer, no network call.
     func toggleListening() async {
+        if let demoScript, !demoScript.isEmpty {
+            await handleDemoToggle(demoScript)
+            return
+        }
         switch consultState {
         case .idle:      await startListening()
         case .listening: await stopAndSend()
         case .speaking:  interrupt()
         case .thinking:  break  // can't interrupt before the first token arrives
+        }
+    }
+
+    // MARK: - Private: Demo Mode scripted interaction
+
+    /// Drives one scripted turn per tap, cycling through `demoScript`:
+    ///   idle      → "speaks" the next scripted question into `liveTranscript`, then sends it
+    ///   listening → cancel (physician tapped again before the simulated question finished)
+    ///   speaking/thinking → interrupt, same as the real path
+    private func handleDemoToggle(_ script: [(question: String, answer: String)]) async {
+        switch consultState {
+        case .idle:
+            let turn = script[demoScriptIndex % script.count]
+            demoScriptIndex += 1
+            consultState = .listening
+            liveTranscript = ""
+            for word in turn.question.split(separator: " ") {
+                guard consultState == .listening else { return }
+                liveTranscript += liveTranscript.isEmpty ? String(word) : " " + word
+                try? await Task.sleep(for: .milliseconds(90))
+            }
+            try? await Task.sleep(for: .milliseconds(400))
+            guard consultState == .listening else { return }
+            liveTranscript = ""
+            consultState = .idle
+            await sendDemoAnswer(question: turn.question, answer: turn.answer)
+        case .listening:
+            consultState = .idle
+        case .speaking, .thinking:
+            interrupt()
+        }
+    }
+
+    /// Mirrors `sendToClaud(question:)` but streams a canned answer locally instead of
+    /// calling `llmService` — guarantees zero network calls in Demo Mode regardless of
+    /// which `LLMServiceProtocol` conformer happens to be injected.
+    private func sendDemoAnswer(question: String, answer: String) async {
+        messages.append(VoiceConsultMessage(role: "user", text: question))
+        consultState           = .thinking
+        streamingResponseText  = ""
+        pendingUtteranceBuffer = ""
+        streamingComplete      = false
+
+        streamingTask = Task { [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, self.consultState == .thinking else { return }
+            self.consultState = .speaking
+
+            for token in answer.components(separatedBy: " ") {
+                guard !Task.isCancelled else { break }
+                try? await Task.sleep(for: .milliseconds(40))
+                self.streamingResponseText  += token + " "
+                self.pendingUtteranceBuffer += token + " "
+                self.drainCompletedSentences()
+            }
+            guard !Task.isCancelled else { return }
+
+            let tail = self.pendingUtteranceBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty {
+                self.speakImmediate(tail)
+                self.pendingUtteranceBuffer = ""
+            }
+            self.streamingComplete = true
+            if !self.synthesizer.isSpeaking {
+                self.finalizeResponse()
+            }
         }
     }
 
@@ -301,6 +391,16 @@ final class VoiceConsultationViewModel {
     /// `.playAndRecord` lets AVSpeechSynthesizer play responses while the mic stays
     /// primed for the next question. `.allowBluetooth` routes through the glasses
     /// HFP mic when they are the active Bluetooth audio source.
+    ///
+    /// Sequencing note: AVAudioSession supports only one active category configuration
+    /// at a time. Voice Consult now only launches post-encounter (from NoteView, after
+    /// endEncounter() has already returned), and endEncounter() calls
+    /// GlassesService.stopAudioCapture() — which calls setActive(false) — before
+    /// transcription or note generation even begin. So by the time this method can run,
+    /// the ambient encounter-recording session has been fully deactivated for at least
+    /// several seconds. This eliminates the same-time "session already active for a
+    /// different category" conflict that occurred when Voice Consult could be opened
+    /// mid-encounter, while ambient capture was still holding the session.
     private func configureAudioSession() throws {
         let avSession = AVAudioSession.sharedInstance()
         try avSession.setCategory(
@@ -410,8 +510,12 @@ final class VoiceConsultationViewModel {
         streamingTask = Task { [weak self] in
             guard let self else { return }
             do {
+                // Pass `note` on every turn (not just the opening message) so Claude
+                // stays grounded in the actual chief complaint/assessment/plan for the
+                // whole conversation, not just the first exchange.
                 let stream = llmService.streamDiagnosticConsultation(
                     for: session,
+                    note: note,
                     question: question
                 )
                 for try await token in stream {
@@ -510,27 +614,40 @@ final class VoiceConsultationViewModel {
         if handsFreeModeEnabled {
             Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(600))
-                await self?.startListening()
+                // Demo Mode must never fall through to the real mic path here —
+                // route back through toggleListening() so a demoScript (if any) keeps
+                // driving the scripted turns instead of starting SFSpeechRecognizer.
+                await self?.toggleListening()
             }
         }
     }
 
     // MARK: - Private: opening context message
 
-    /// Builds the first "assistant" message from session data. No API call is made.
+    /// Builds the first "assistant" message from the finalized note and session. No API
+    /// call is made — this is assembled locally so it renders instantly.
     ///
-    /// This gives the physician immediate confirmation of what patient context the AI
-    /// has available before they ask the first question.
-    private func buildOpeningMessage(for session: EncounterSession) -> String {
+    /// Leads with the NOTE (chief complaint, assessment, plan) rather than the raw
+    /// transcript: by the time Voice Consult is reachable, the physician has already
+    /// reviewed the generated note, so that reviewed content — not a live half-blind
+    /// transcript — is the right thing for Claude to discuss. The transcript is still
+    /// included as a shorter excerpt for additional color.
+    private func buildOpeningMessage(for session: EncounterSession, note: ClinicalNote) -> String {
         var parts: [String] = []
+
+        parts.append("I have the completed clinical note. Chief complaint: \(note.chiefComplaint)")
+        if !note.assessment.isEmpty {
+            parts.append("Assessment: \(note.assessment)")
+        }
+        if !note.plan.isEmpty {
+            parts.append("Plan: \(note.plan)")
+        }
 
         if !session.fullTranscript.isEmpty {
             let preview = session.fullTranscript.count > 150
                 ? String(session.fullTranscript.prefix(150)) + "…"
                 : session.fullTranscript
-            parts.append("I have the encounter transcript: \(preview)")
-        } else {
-            parts.append("I'm ready to consult — no transcript yet. I'll work from your exam findings and questions.")
+            parts.append("Encounter transcript excerpt: \(preview)")
         }
 
         if !session.examFindings.isEmpty {
@@ -543,7 +660,7 @@ final class VoiceConsultationViewModel {
             parts.append("Exam findings: \(list)")
         }
 
-        parts.append("Tap the microphone or tap the side of your glasses to ask a question.")
+        parts.append("Tap the microphone or tap the side of your glasses to discuss the assessment and plan.")
         return parts.joined(separator: " ")
     }
 }

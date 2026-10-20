@@ -36,6 +36,12 @@ final class NoteViewModel {
     /// Wall-clock time when Claude first generated this note.
     let generatedAt: Date
 
+    /// The original note's identity and raw model output — retained (but not shown in the
+    /// UI) so `currentNote` can reconstruct a full `ClinicalNote` for Voice Consult without
+    /// losing these fields.
+    private let noteId: UUID
+    private let originalRawJSON: String
+
     // MARK: - Editable SOAP fields
     //
     // Populated from Claude's output at init. Physician edits are written directly
@@ -138,6 +144,28 @@ final class NoteViewModel {
         session.examFindings
     }
 
+    /// The encounter session this note was generated from, exposed read-only so NoteView
+    /// can pass it into VoiceConsultationView's "Discuss with AI" flow.
+    var encounterSession: EncounterSession { session }
+
+    /// Reconstructs a `ClinicalNote` from the CURRENT (possibly physician-edited) field
+    /// values — not Claude's original output — so Voice Consult discusses exactly what the
+    /// physician has reviewed, not a stale pre-edit version.
+    var currentNote: ClinicalNote {
+        ClinicalNote(
+            id: noteId,
+            encounterSessionId: session.id,
+            generatedAt: generatedAt,
+            chiefComplaint: chiefComplaint,
+            historyOfPresentIllness: hpi,
+            physicalExamFindings: physicalExam,
+            assessment: assessment,
+            plan: plan,
+            rawJSON: originalRawJSON,
+            isEdited: isDirty
+        )
+    }
+
     // MARK: - Init
 
     /// Creates the ViewModel from a generated note and its source encounter session.
@@ -157,6 +185,8 @@ final class NoteViewModel {
         self.session     = session
         self.llmService  = llmService
         self.generatedAt = note.generatedAt
+        self.noteId          = note.id
+        self.originalRawJSON = note.rawJSON
 
         // Populate the editable working copies from Claude's output.
         chiefComplaint = note.chiefComplaint

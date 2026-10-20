@@ -43,6 +43,12 @@ enum EncounterState: Equatable {
     private let glassesService: any GlassesServiceProtocol
     private let llmService: any LLMServiceProtocol
 
+    /// True when this encounter is running Demo Mode's scripted scenario instead of real
+    /// audio capture + transcription. Drives `startRecording()`/`endEncounter()` to stream
+    /// `DemoContent.transcriptScript` into `liveTranscript` rather than accumulating real
+    /// PCM audio. Passed in by the View from `AppServices.shared.mode` — see AppServices.swift.
+    private let isDemoMode: Bool
+
     // MARK: - Observable state (read by the View)
 
     /// Current lifecycle phase. Drives all conditional UI rendering.
@@ -71,6 +77,11 @@ enum EncounterState: Equatable {
     /// Non-nil when an error alert should be shown to the physician.
     private(set) var errorMessage: String?
 
+    /// Demo Mode only: the scripted transcript, filled in line-by-line as
+    /// `DemoContent.transcriptScript` plays out. Always empty in Real mode — real audio
+    /// is only ever transcribed once, in a single batch, at `endEncounter()`.
+    private(set) var liveTranscript: String = ""
+
     /// Convenience accessor — true while the LLM call is in flight.
     var isGeneratingNote: Bool { state == .processingNote }
 
@@ -97,6 +108,7 @@ enum EncounterState: Equatable {
     private var connectionPollingTask: Task<Void, Never>?
     private var audioConsumptionTask: Task<Void, Never>?
     private var hardwareTriggerClearTask: Task<Void, Never>?
+    private var demoTranscriptTask: Task<Void, Never>?
 
     // MARK: - Init
 
@@ -113,10 +125,12 @@ enum EncounterState: Equatable {
     /// tests pass MockGlassesService() to avoid touching real hardware.
     init(
         glassesService: any GlassesServiceProtocol = MockGlassesService(),
-        llmService: any LLMServiceProtocol = MockLLMService()
+        llmService: any LLMServiceProtocol = MockLLMService(),
+        isDemoMode: Bool = true
     ) {
         self.glassesService = glassesService
         self.llmService = llmService
+        self.isDemoMode = isDemoMode
 
         // Capture the stream value before entering the Task so the closure
         // only needs a weak reference to self (not to glassesService).
@@ -242,29 +256,50 @@ enum EncounterState: Equatable {
         stopElapsedTimer()
 
         // Measure recording duration before stopping capture.
+        // stopAudioCapture() deactivates the ambient AVAudioSession (setActive(false)) —
+        // this must happen here, before transcription/note generation, so that by the time
+        // the physician can reach Voice Consult (post-encounter, from NoteView), the
+        // ambient session is guaranteed long since released and Voice Consult's own
+        // .playAndRecord session activation can never race it.
         let recordingDuration = audioRecordingStart.map { Int(Date().timeIntervalSince($0)) } ?? 0
         glassesService.stopAudioCapture()
         audioConsumptionTask?.cancel()
         audioConsumptionTask = nil
         print("ClinicalAI 📝 audio capture stopped — \(recordingDuration) seconds recorded")
 
-        // Transcribe the accumulated PCM audio and store in the session so that
-        // LLMService.generateNote() picks it up via session.fullTranscript.
-        let capturedAudio = accumulatedAudioData
-        accumulatedAudioData = Data()
-        if !capturedAudio.isEmpty {
-            do {
-                let transcript = try await llmService.transcribeAudio(capturedAudio)
-                let wordCount = transcript.split(separator: " ").count
-                print("ClinicalAI 📝 transcription complete — \(wordCount) words")
-                session.audioSegments.append(TimestampedAudio(
-                    timestamp: 0,
-                    durationSeconds: Double(recordingDuration),
-                    transcription: transcript
-                ))
-                currentSession = session
-            } catch {
-                print("ClinicalAI 📝 transcription failed: \(error.localizedDescription) — proceeding without transcript")
+        if isDemoMode {
+            // No real transcription step — the scripted transcript (whatever portion
+            // played out, or the full script if the encounter ran long enough) IS the
+            // transcript. Use the full script regardless of how much of it had streamed
+            // into the UI, so a note generated from an early "End Encounter" tap is still
+            // complete and consistent with the bundled demo photos.
+            demoTranscriptTask?.cancel()
+            demoTranscriptTask = nil
+            session.audioSegments.append(TimestampedAudio(
+                timestamp: 0,
+                durationSeconds: Double(recordingDuration),
+                transcription: DemoContent.fullTranscript
+            ))
+            currentSession = session
+        } else {
+            // Transcribe the accumulated PCM audio and store in the session so that
+            // LLMService.generateNote() picks it up via session.fullTranscript.
+            let capturedAudio = accumulatedAudioData
+            accumulatedAudioData = Data()
+            if !capturedAudio.isEmpty {
+                do {
+                    let transcript = try await llmService.transcribeAudio(capturedAudio)
+                    let wordCount = transcript.split(separator: " ").count
+                    print("ClinicalAI 📝 transcription complete — \(wordCount) words")
+                    session.audioSegments.append(TimestampedAudio(
+                        timestamp: 0,
+                        durationSeconds: Double(recordingDuration),
+                        transcription: transcript
+                    ))
+                    currentSession = session
+                } catch {
+                    print("ClinicalAI 📝 transcription failed: \(error.localizedDescription) — proceeding without transcript")
+                }
             }
         }
 
@@ -293,8 +328,11 @@ enum EncounterState: Equatable {
         stopConnectionPolling()
         audioConsumptionTask?.cancel()
         audioConsumptionTask = nil
+        demoTranscriptTask?.cancel()
+        demoTranscriptTask = nil
         accumulatedAudioData = Data()
         audioRecordingStart = nil
+        liveTranscript = ""
         connectionStatus = .disconnected
         discoveredDevices = []
         currentSession = nil
@@ -314,6 +352,7 @@ enum EncounterState: Equatable {
         // Reset audio accumulation buffer for this new recording.
         accumulatedAudioData = Data()
         audioRecordingStart = Date()
+        liveTranscript = ""
 
         let session = EncounterSession(
             id: UUID(),
@@ -329,14 +368,35 @@ enum EncounterState: Equatable {
         state = .recording
         startElapsedTimer()
 
-        // Start audio capture and accumulate raw PCM chunks into accumulatedAudioData.
-        // The buffer is consumed in endEncounter() for transcription.
-        if let audioStream = try? await glassesService.startAudioCapture() {
-            audioConsumptionTask = Task { [weak self] in
-                for await chunk in audioStream {
-                    guard let self, self.state == .recording else { break }
-                    self.accumulatedAudioData.append(chunk.data)
+        if isDemoMode {
+            // No real audio pipeline in Demo Mode — stream the scripted transcript
+            // straight into the UI instead. See startDemoTranscriptStreaming().
+            startDemoTranscriptStreaming()
+        } else {
+            // Start audio capture and accumulate raw PCM chunks into accumulatedAudioData.
+            // The buffer is consumed in endEncounter() for transcription.
+            if let audioStream = try? await glassesService.startAudioCapture() {
+                audioConsumptionTask = Task { [weak self] in
+                    for await chunk in audioStream {
+                        guard let self, self.state == .recording else { break }
+                        self.accumulatedAudioData.append(chunk.data)
+                    }
                 }
+            }
+        }
+    }
+
+    /// Demo Mode only: plays `DemoContent.transcriptScript` into `liveTranscript` line by
+    /// line, pacing each line by its scripted delay (~35 s total). Stops early if the
+    /// encounter ends (or the task is cancelled) before the script finishes.
+    private func startDemoTranscriptStreaming() {
+        demoTranscriptTask?.cancel()
+        demoTranscriptTask = Task { [weak self] in
+            for line in DemoContent.transcriptScript {
+                try? await Task.sleep(for: .seconds(line.delay))
+                guard let self, self.state == .recording, !Task.isCancelled else { return }
+                let entry = "\(line.speaker): \(line.text)"
+                self.liveTranscript += self.liveTranscript.isEmpty ? entry : " " + entry
             }
         }
     }

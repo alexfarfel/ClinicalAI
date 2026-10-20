@@ -46,10 +46,23 @@ struct NoteView: View {
     /// drives the full-screen image viewer sheet.
     @State private var fullScreenImageData: Data?
 
+    /// Drives navigation to VoiceConsultationView. Voice Consult only launches from here —
+    /// post-encounter, once a note exists to ground the conversation and the ambient
+    /// AVAudioSession has been released (see EncounterViewModel.endEncounter()).
+    @State private var showVoiceConsult = false
+
     // MARK: - Init
 
+    /// `llmService` comes from `AppServices.shared` so "Regenerate Note" uses the same
+    /// service pair as the rest of the app — never constructed directly here. Previously
+    /// this always defaulted to `MockLLMService()` regardless of mode (a pre-existing gap:
+    /// Regenerate silently never called the real API in Real mode).
     init(note: ClinicalNote, session: EncounterSession) {
-        _viewModel = State(wrappedValue: NoteViewModel(note: note, session: session))
+        _viewModel = State(wrappedValue: NoteViewModel(
+            note: note,
+            session: session,
+            llmService: AppServices.shared.llmService
+        ))
     }
 
     // MARK: - Body
@@ -123,6 +136,11 @@ struct NoteView: View {
                 .padding(.top, 20)
                 .padding(.bottom, 16)
 
+                // ── Discuss with AI section ───────────────────────────────────
+                discussWithAISection
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 12)
+
                 // ── Regenerate section ────────────────────────────────────────
                 regenerateSection
                     .padding(.horizontal, 20)
@@ -181,6 +199,13 @@ struct NoteView: View {
         } message: {
             Text(viewModel.regenerationError ?? "")
         }
+        // ── Voice Consult — pushed post-encounter, grounded in the finalized note ─────
+        .navigationDestination(isPresented: $showVoiceConsult) {
+            VoiceConsultationView(
+                session: viewModel.encounterSession,
+                note: viewModel.currentNote
+            )
+        }
     }
 
     // MARK: - Note meta header
@@ -218,6 +243,25 @@ struct NoteView: View {
             }
             .font(.caption.weight(.medium))
         }
+    }
+
+    // MARK: - Discuss with AI section
+
+    /// Launches Voice Consult, grounded in this finalized (and possibly physician-edited)
+    /// note. This is the only place Voice Consult can be reached from — it moved here from
+    /// the active EncounterView so Claude always has the full reviewed assessment and plan,
+    /// and so the ambient encounter AVAudioSession is guaranteed to already be deactivated.
+    private var discussWithAISection: some View {
+        Button {
+            showVoiceConsult = true
+        } label: {
+            Label("Discuss with AI", systemImage: "waveform.and.mic")
+                .font(.headline)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(.teal)
     }
 
     // MARK: - Regenerate section

@@ -199,21 +199,35 @@ protocol LLMServiceProtocol {
     ///
     /// Example use in a ViewModel:
     /// ```swift
-    /// for try await token in llmService.streamDiagnosticConsultation(for: session, question: text) {
+    /// for try await token in llmService.streamDiagnosticConsultation(for: session, note: note, question: text) {
     ///     responseBuffer += token
     /// }
     /// ```
     ///
     /// - Parameters:
-    ///   - session: The active encounter, used to provide clinical context to Claude.
+    ///   - session: The active/completed encounter, used to provide transcript and exam-
+    ///     finding context to Claude.
+    ///   - note: The finalized SOAP note, when consulting post-encounter. Included in the
+    ///     prompt on EVERY call (not just an opening message) so Claude can discuss the
+    ///     actual chief complaint, assessment, and plan throughout the WHOLE conversation —
+    ///     not just answer the first question with that context and go blind afterward.
+    ///     Pass `nil` for pre-encounter/mid-encounter consultations where no note exists yet.
     ///   - question: The physician's specific question or concern.
     /// - Returns: A throwing async stream of text tokens (individual words or sub-word pieces).
-    func streamDiagnosticConsultation(for session: EncounterSession, question: String) -> AsyncThrowingStream<String, Error>
+    func streamDiagnosticConsultation(
+        for session: EncounterSession,
+        note: ClinicalNote?,
+        question: String
+    ) -> AsyncThrowingStream<String, Error>
 
-    /// Transcribes raw 16 kHz mono 16-bit PCM audio using on-device SFSpeechRecognizer.
+    /// Transcribes raw 16 kHz mono 16-bit PCM audio using SFSpeechRecognizer.
     ///
-    /// The audio is written to a temporary WAV file (WAV header prepended to the raw PCM),
-    /// fed to SFSpeechRecognizer, and the temp file is deleted immediately after.
+    /// Internally splits the audio into ~30 s chunks before transcribing — SFSpeechRecognizer
+    /// force-finalizes any single request after roughly 60 seconds, so a full clinical
+    /// encounter (300–500+ s) must be chunked or only the first portion is ever transcribed.
+    /// Each chunk is written to its own temporary WAV file (WAV header prepended to the raw
+    /// PCM), fed to SFSpeechRecognizer sequentially, and the temp file is deleted immediately
+    /// after. The per-chunk transcripts are concatenated in order.
     ///
     /// - Parameter audioData: Raw 16-bit little-endian PCM bytes at 16 kHz, mono.
     ///   This is the format produced by the AVAudioEngine tap in GlassesService.
@@ -234,7 +248,13 @@ final class LLMService: LLMServiceProtocol {
     // MARK: Constants
 
     /// The Claude model to use. Pin to a specific version so API changes don't break parsing.
-    private let model = "claude-sonnet-4-20250514"
+    ///
+    /// Single shared constant — read by BOTH generateNote() and streamDiagnosticConsultation(),
+    /// so there is only ever one place to update when Anthropic ships a new model. (A prior
+    /// "Sonnet 4" deprecation error traced back to this string; both call sites were already
+    /// wired to this same constant, so there was never a risk of one being updated and not
+    /// the other — the error was simply this constant being stale everywhere at once.)
+    private let model = "claude-sonnet-5"
 
     /// Maximum tokens in Claude's response for note generation.
     /// SOAP notes are typically 300–600 words; 2048 tokens is generous headroom.
@@ -254,10 +274,20 @@ final class LLMService: LLMServiceProtocol {
         """
 
     /// System prompt for the real-time diagnostic consultation chat (Phase 2).
+    ///
+    /// The finalized note's chief complaint/assessment/plan (when consulting
+    /// post-encounter) is per-encounter data, so it travels in the dynamic user message
+    /// built by buildDiagnosticUserMessage() on every turn — not here. This static prompt
+    /// just tells Claude, once, how to treat that note section when it's present.
     private let diagnosticSystemPrompt = """
-        You are an AI diagnostic partner assisting a physician during a clinical encounter. \
-        Provide differential diagnoses with likelihood assessments, suggest targeted exam \
-        maneuvers, and recommend diagnostic tests with rationale. Be concise and clinically focused.
+        You are an AI diagnostic partner assisting a physician, either during a clinical \
+        encounter or afterward while discussing a finalized SOAP note. When the user \
+        message includes a "Finalized clinical note" section (chief complaint, \
+        assessment, plan), treat it as the physician's own reviewed conclusions and \
+        discuss it directly — don't re-derive a fresh differential from scratch. \
+        Otherwise, provide differential diagnoses with likelihood assessments, suggest \
+        targeted exam maneuvers, and recommend diagnostic tests with rationale. Be \
+        concise and clinically focused.
         """
 
     // MARK: Shared infrastructure
@@ -288,6 +318,7 @@ final class LLMService: LLMServiceProtocol {
         )
         let urlRequest = try buildURLRequest(path: "messages", apiKey: apiKey, body: requestBody)
 
+        print("ClinicalAI 📝 generateNote() calling Claude API with model: \(model)")
         let (data, response) = try await urlSession.data(for: urlRequest)
 
         guard let http = response as? HTTPURLResponse else {
@@ -307,6 +338,20 @@ final class LLMService: LLMServiceProtocol {
         print("ClinicalAI 📝 note generation complete")
         return note
     }
+
+    /// Number of raw PCM bytes per second at 16 kHz / 16-bit / mono: 16,000 × 2 × 1.
+    /// Used to convert chunk duration (seconds) into a byte offset for splitting.
+    private let pcmBytesPerSecond = 32_000
+
+    /// Target length of each transcription chunk, in seconds.
+    ///
+    /// SFSpeechRecognizer has a roughly 60-second practical limit per single request
+    /// before Apple force-finalizes recognition (true for both on-device AND server-side
+    /// recognition — it is not just an on-device restriction). A single clinical encounter
+    /// can run 300–500+ seconds, so without chunking only the first ~60 s (often less) is
+    /// ever transcribed and everything after is silently dropped. 30 s keeps every chunk
+    /// safely under that ceiling.
+    private let transcriptionChunkSeconds = 30
 
     func transcribeAudio(_ audioData: Data) async throws -> String {
         guard !audioData.isEmpty else {
@@ -333,8 +378,36 @@ final class LLMService: LLMServiceProtocol {
             )
         }
 
+        // Split the full recording into ~30 s chunks and transcribe each sequentially,
+        // then concatenate — see transcriptionChunkSeconds for why this is required.
+        let chunks = splitPCMIntoChunks(audioData, chunkDurationSeconds: transcriptionChunkSeconds)
+        let approxSeconds = audioData.count / pcmBytesPerSecond
+        print("ClinicalAI 📝 transcribeAudio: \(audioData.count) bytes (~\(approxSeconds)s) split into \(chunks.count) chunk(s) of ~\(transcriptionChunkSeconds)s")
+
+        var transcripts: [String] = []
+        for (index, chunkPCM) in chunks.enumerated() {
+            do {
+                let chunkTranscript = try await transcribeChunk(chunkPCM, recognizer: recognizer)
+                let wordCount = chunkTranscript.split(separator: " ").count
+                print("ClinicalAI 📝 chunk \(index + 1) transcribed: \(wordCount) words")
+                if !chunkTranscript.isEmpty {
+                    transcripts.append(chunkTranscript)
+                }
+            } catch {
+                // Don't let one bad chunk (e.g. a silent stretch the recognizer rejects)
+                // discard the rest of a 5+ minute encounter — log and keep going.
+                print("ClinicalAI 📝 chunk \(index + 1) transcription failed: \(error.localizedDescription) — skipping this chunk, continuing with the rest.")
+            }
+        }
+
+        return transcripts.joined(separator: " ")
+    }
+
+    /// Transcribes a single PCM chunk (already sized to stay under SFSpeechRecognizer's
+    /// practical per-request limit) via SFSpeechURLRecognitionRequest.
+    private func transcribeChunk(_ pcmData: Data, recognizer: SFSpeechRecognizer) async throws -> String {
         // Write the PCM bytes to a temporary WAV file so SFSpeechURLRecognitionRequest can read it.
-        let wavData = buildWAVData(from: audioData)
+        let wavData = buildWAVData(from: pcmData)
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString + ".wav")
         try wavData.write(to: tempURL)
@@ -344,6 +417,10 @@ final class LLMService: LLMServiceProtocol {
         request.shouldReportPartialResults = false
         // Allow server-side recognition for better medical vocabulary accuracy.
         request.requiresOnDeviceRecognition = false
+        // .dictation (not .unspecified/.search/.confirmation) tells the recognizer this is
+        // free-form extended speech rather than a short command — the correct hint for
+        // 30-second clinical-encounter chunks, not a "Hey Siri"-style short utterance.
+        request.taskHint = .dictation
 
         return try await withCheckedThrowingContinuation { continuation in
             var didResume = false
@@ -358,6 +435,26 @@ final class LLMService: LLMServiceProtocol {
                 }
             }
         }
+    }
+
+    /// Splits raw 16-bit mono PCM data into sequential chunks of approximately
+    /// `chunkDurationSeconds` each, aligned to 2-byte sample boundaries so no sample is split.
+    private func splitPCMIntoChunks(_ pcmData: Data, chunkDurationSeconds: Int) -> [Data] {
+        var chunkByteSize = pcmBytesPerSecond * chunkDurationSeconds
+        chunkByteSize -= chunkByteSize % 2  // align to whole 16-bit samples
+
+        guard chunkByteSize > 0, pcmData.count > chunkByteSize else {
+            return [pcmData]
+        }
+
+        var chunks: [Data] = []
+        var offset = pcmData.startIndex
+        while offset < pcmData.endIndex {
+            let end = min(offset + chunkByteSize, pcmData.endIndex)
+            chunks.append(pcmData.subdata(in: offset..<end))
+            offset = end
+        }
+        return chunks
     }
 
     /// Builds a 16-bit mono PCM WAV file by prepending the 44-byte RIFF header to raw PCM bytes.
@@ -400,14 +497,30 @@ final class LLMService: LLMServiceProtocol {
         return wav
     }
 
-    func streamDiagnosticConsultation(for encounterSession: EncounterSession, question: String) -> AsyncThrowingStream<String, Error> {
+    func streamDiagnosticConsultation(
+        for encounterSession: EncounterSession,
+        note: ClinicalNote?,
+        question: String
+    ) -> AsyncThrowingStream<String, Error> {
         // The closure captures the request-building work so it runs only when the stream
         // is first iterated, not at call time. This avoids blocking the caller.
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     let apiKey = try self.loadAPIKey()
-                    let userMessage = self.buildDiagnosticUserMessage(for: encounterSession, question: question)
+                    let userMessage = self.buildDiagnosticUserMessage(for: encounterSession, note: note, question: question)
+
+                    // Confirm the note's assessment/plan text is actually present in THIS
+                    // turn's prompt — runs on every call (turn 1, follow-ups, everything
+                    // after), not just when the opening message is first displayed locally.
+                    if let note, !note.assessment.isEmpty, !note.plan.isEmpty {
+                        let assessmentIncluded = userMessage.contains(note.assessment)
+                        let planIncluded = userMessage.contains(note.plan)
+                        print("ClinicalAI 📝 streamDiagnosticConsultation() turn includes note context — assessment in prompt: \(assessmentIncluded), plan in prompt: \(planIncluded)")
+                    } else {
+                        print("ClinicalAI 📝 streamDiagnosticConsultation() turn has no note context (pre/mid-encounter call, or note has empty fields)")
+                    }
+
                     let requestBody = AnthropicRequest(
                         model: self.model,
                         maxTokens: self.diagnosticMaxTokens,
@@ -417,6 +530,7 @@ final class LLMService: LLMServiceProtocol {
                     )
                     let urlRequest = try self.buildURLRequest(path: "messages", apiKey: apiKey, body: requestBody)
 
+                    print("ClinicalAI 📝 streamDiagnosticConsultation() calling Claude API with model: \(self.model)")
                     let (bytes, response) = try await self.urlSession.bytes(for: urlRequest)
                     guard let http = response as? HTTPURLResponse else {
                         throw LLMServiceError.invalidResponse
@@ -507,8 +621,26 @@ final class LLMService: LLMServiceProtocol {
     /// Builds the text-only user message for a diagnostic consultation.
     ///
     /// No images are sent here — this endpoint is optimised for real-time latency.
-    private func buildDiagnosticUserMessage(for session: EncounterSession, question: String) -> String {
+    ///
+    /// When `note` is present (post-encounter consultations), its chief complaint,
+    /// assessment, and plan are included FIRST, on every call — not only when building
+    /// the locally-displayed opening message. Without this, Claude would answer the first
+    /// question with the note in view (because the opening message shows it on-screen)
+    /// but every actual API call would still only carry session.fullTranscript + exam
+    /// findings, making follow-up answers blind to the assessment/plan the physician is
+    /// actually trying to discuss.
+    private func buildDiagnosticUserMessage(for session: EncounterSession, note: ClinicalNote?, question: String) -> String {
         var parts: [String] = []
+
+        if let note {
+            parts.append("Finalized clinical note — Chief complaint: \(note.chiefComplaint)")
+            if !note.assessment.isEmpty {
+                parts.append("Assessment:\n\(note.assessment)")
+            }
+            if !note.plan.isEmpty {
+                parts.append("Plan:\n\(note.plan)")
+            }
+        }
 
         if !session.fullTranscript.isEmpty {
             parts.append("Current encounter transcript:\n\(session.fullTranscript)")
@@ -624,107 +756,43 @@ final class LLMService: LLMServiceProtocol {
 
 // MARK: - MockLLMService
 
-/// Development-only implementation that returns hardcoded data without hitting the API.
+/// Drives Demo Mode's note generation and transcription (see AppServices.swift), and
+/// also used in Xcode Previews / anywhere a real API key shouldn't be required.
 ///
-/// Use this in:
-///   - Xcode Previews (no API key needed in the simulator).
-///   - Unit tests (fast, deterministic, free).
-///   - UI walkthroughs when demonstrating the app to non-medical stakeholders.
-///
-/// The note reflects a realistic community-acquired pneumonia case so reviewers can
-/// evaluate the note format and layout with clinically meaningful content.
+/// `generateNote` and `transcribeAudio` return the fixed Demo Mode scenario from
+/// `DemoContent` (Maria Chen — knee injury, shin abrasion, forearm rash) so the note the
+/// physician reviews always matches the three bundled demo exam photos.
 class MockLLMService: LLMServiceProtocol {
 
     func generateNote(from session: EncounterSession) async throws -> ClinicalNote {
         // Simulate the 3–8 s that a real API call takes so UI loading states can be tested.
         try await Task.sleep(for: .seconds(2))
-
-        let rawJSON = """
-        {
-          "chiefComplaint": "Productive cough, fever, and right-sided chest pain for 3 days",
-          "historyOfPresentIllness": "Mr. J.D. is a 52-year-old male with a history of type 2 \
-        diabetes mellitus who presents with a 3-day history of productive cough with yellow-green \
-        sputum, subjective fever measured at 38.9°C at home, and right-sided pleuritic chest pain \
-        that worsens with deep inspiration. He reports associated fatigue and markedly decreased \
-        appetite. He denies hemoptysis, orthopnea, or lower extremity edema. He completed a course \
-        of antibiotics for an upper respiratory infection approximately 6 weeks ago. No sick contacts \
-        identified. He is a former smoker with a 15 pack-year history, quit 8 years ago.",
-          "physicalExamFindings": "Vital signs: Temperature 38.6°C, HR 98 bpm, BP 138/84 mmHg, \
-        RR 20 breaths/min, O2 saturation 95% on room air. General: Alert and oriented ×3, in mild \
-        respiratory distress. Pulmonary: Dullness to percussion over the right lower lobe posteriorly. \
-        Tactile fremitus increased at the right lower lobe. Auscultation reveals crackles and bronchial \
-        breath sounds in the right lower lobe; left lung fields clear. Visual exam image demonstrates \
-        right-sided reduced excursion consistent with splinting. Cardiac: Regular rate and rhythm, no \
-        murmurs or gallops. Skin: Mild diaphoresis noted.",
-          "assessment": "1. Community-acquired pneumonia (CAP), right lower lobe — CURB-65 score \
-        1 (age ≥65 not met; urea pending; RR 20; BP within normal limits; not confused); low severity, \
-        outpatient management appropriate.\n2. Type 2 diabetes mellitus — unrelated to acute presentation; \
-        monitor for hyperglycemia during illness.",
-          "plan": "1. Amoxicillin-clavulanate 875/125 mg PO twice daily × 5 days.\n\
-        2. Azithromycin 500 mg PO Day 1, then 250 mg PO Days 2–5 for atypical organism coverage.\n\
-        3. Acetaminophen 1000 mg PO every 6 hours as needed for fever and pain.\n\
-        4. Encourage oral hydration, target 2–3 L per day.\n\
-        5. Follow-up in 48–72 hours or sooner if symptoms worsen or O2 saturation drops below 92%.\n\
-        6. Return precautions: worsening dyspnea, hemoptysis, altered mental status → Emergency Department.\n\
-        7. Chest X-ray follow-up in 6 weeks to confirm clearance and rule out underlying mass."
-        }
-        """
-
-        return ClinicalNote(
-            id: UUID(),
-            encounterSessionId: session.id,
-            generatedAt: Date(),
-            chiefComplaint: "Productive cough, fever, and right-sided chest pain for 3 days",
-            historyOfPresentIllness: """
-                Mr. J.D. is a 52-year-old male with a history of type 2 diabetes mellitus \
-                who presents with a 3-day history of productive cough with yellow-green sputum, \
-                subjective fever measured at 38.9°C at home, and right-sided pleuritic chest pain \
-                that worsens with deep inspiration. He reports associated fatigue and markedly \
-                decreased appetite. He denies hemoptysis, orthopnea, or lower extremity edema. \
-                He completed a course of antibiotics for an upper respiratory infection \
-                approximately 6 weeks ago. No sick contacts identified. He is a former smoker \
-                with a 15 pack-year history, quit 8 years ago.
-                """,
-            physicalExamFindings: """
-                Vital signs: Temperature 38.6°C, HR 98 bpm, BP 138/84 mmHg, RR 20 breaths/min, \
-                O2 saturation 95% on room air. General: Alert and oriented ×3, in mild respiratory \
-                distress. Pulmonary: Dullness to percussion over the right lower lobe posteriorly. \
-                Tactile fremitus increased at the right lower lobe. Auscultation reveals crackles \
-                and bronchial breath sounds in the right lower lobe; left lung fields clear. \
-                Visual exam image demonstrates right-sided reduced excursion consistent with splinting. \
-                Cardiac: Regular rate and rhythm, no murmurs or gallops. Skin: Mild diaphoresis.
-                """,
-            assessment: """
-                1. Community-acquired pneumonia (CAP), right lower lobe — CURB-65 score 1 \
-                (age ≥65 not met; urea pending; RR 20; BP within normal limits; not confused); \
-                low severity, outpatient management appropriate.
-                2. Type 2 diabetes mellitus — unrelated to acute presentation; monitor for \
-                hyperglycemia during illness.
-                """,
-            plan: """
-                1. Amoxicillin-clavulanate 875/125 mg PO twice daily × 5 days.
-                2. Azithromycin 500 mg PO Day 1, then 250 mg PO Days 2–5 (atypical coverage).
-                3. Acetaminophen 1000 mg PO every 6 hours as needed for fever and pain.
-                4. Encourage oral hydration, target 2–3 L per day.
-                5. Follow-up in 48–72 hours or sooner if symptoms worsen or O2 saturation \
-                drops below 92%.
-                6. Return precautions: worsening dyspnea, hemoptysis, altered mental status \
-                → Emergency Department.
-                7. Chest X-ray follow-up in 6 weeks to confirm clearance and rule out \
-                underlying mass.
-                """,
-            rawJSON: rawJSON,
-            isEdited: false
-        )
+        return DemoContent.soapNote(sessionId: session.id)
     }
 
     func transcribeAudio(_ audioData: Data) async throws -> String {
-        // Return a plausible mock transcript so the note-generation prompt has something to work with.
+        // Demo Mode normally bypasses this entirely (EncounterViewModel streams
+        // DemoContent.transcriptScript directly into the UI and writes
+        // DemoContent.fullTranscript straight into the session). This exists so the
+        // method still returns something sensible if ever called directly, e.g. in a test.
         try await Task.sleep(for: .milliseconds(800))
-        return "Patient presents with productive cough, fever of 38.9 degrees Celsius, and right-sided pleuritic chest pain for three days. He denies hemoptysis. He is a former smoker, quit eight years ago. On exam, decreased breath sounds at the right lower lobe with crackles."
+        return DemoContent.fullTranscript
     }
 
-    func streamDiagnosticConsultation(for session: EncounterSession, question: String) -> AsyncThrowingStream<String, Error> {
+    func streamDiagnosticConsultation(
+        for session: EncounterSession,
+        note: ClinicalNote?,
+        question: String
+    ) -> AsyncThrowingStream<String, Error> {
+        // Mirror the live implementation's confirmation log so console output looks the
+        // same in Previews/tests as it does against the real API — every turn, not just
+        // the first, should show whether note context (assessment/plan) is included.
+        if let note, !note.assessment.isEmpty, !note.plan.isEmpty {
+            print("ClinicalAI 📝 [Mock] streamDiagnosticConsultation() turn includes note context — assessment present: true, plan present: true")
+        } else {
+            print("ClinicalAI 📝 [Mock] streamDiagnosticConsultation() turn has no note context (pre/mid-encounter call, or note has empty fields)")
+        }
+
         // Realistic diagnostic response streamed word-by-word to exercise the streaming UI.
         let fullResponse = """
             Based on the clinical presentation — productive cough, fever, pleuritic chest pain, \

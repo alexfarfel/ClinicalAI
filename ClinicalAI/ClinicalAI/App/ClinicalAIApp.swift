@@ -2,14 +2,24 @@
 // ClinicalAI — App Entry Point
 //
 // Responsibilities at launch:
-//   1. Call Wearables.configure() so the MWDAT SDK is ready before any service is created.
-//   2. Observe registrationStateStream() and show MetaAIRegistrationView when the app
-//      is not yet registered with the Meta AI companion app (one-time physician setup).
-//   3. Check whether an Anthropic API key is in the Keychain; show setup if not.
-//   4. Wire the scene's onOpenURL callback back to Wearables so the deep-link callback
-//      from the Meta AI app is delivered to the SDK to complete registration.
+//   1. Show LaunchChoiceView ("Try Demo" / "Connect Glasses") until AppMode is chosen.
+//   2. In Real mode only: lazily call Wearables.configure() via AppServices (NOT here,
+//      and NOT at app init — see AppServices.configureWearablesIfNeeded()), observe
+//      registrationStateStream(), and show MetaAIRegistrationView when the app is not
+//      yet registered with the Meta AI companion app (one-time physician setup).
+//   3. In Real mode only: check whether an Anthropic API key is in the Keychain; show
+//      setup if not.
+//   4. In Real mode only: wire the scene's onOpenURL callback back to Wearables so the
+//      deep-link callback from the Meta AI app is delivered to the SDK to complete
+//      registration.
 //
-// Registration flow (one-time physician setup):
+// Demo mode deliberately skips ALL of the above — it must launch cleanly on a phone
+// with no Meta AI app installed and no glasses paired. See AppServices.swift and
+// CLAUDE.md "Demo vs. Real mode" for the invariant this relies on: Demo mode never
+// constructs a GlassesService instance, and this file never calls into MWDATCore
+// unless `appMode == .real`.
+//
+// Registration flow (one-time physician setup, Real mode only):
 //   a. SDK emits .available from registrationStateStream() → MetaAIRegistrationView appears.
 //   b. Physician taps "Set Up in Meta AI" → Wearables.shared.startRegistration() opens Meta AI.
 //   c. Physician grants access in the Meta AI app and taps "Done".
@@ -42,119 +52,129 @@ import SwiftUI
 @main
 struct ClinicalAIApp: App {
 
-    /// Tracks the current MWDAT registration state.
+    /// The physician's mode choice, persisted across launches. `.notSet` shows
+    /// LaunchChoiceView instead of the main app.
+    @AppStorage(AppMode.storageKey) private var appMode: AppMode = .notSet
+
+    /// Tracks the current MWDAT registration state. Only ever populated in Real mode.
     /// Starts nil (stream not yet emitted); the .task below fills it on first emission.
     @State private var registrationState: RegistrationState? = nil
 
     /// Sheet is visible while registration is needed (.available) or in-flight (.registering).
-    /// Dismissed automatically when the stream emits .registered.
+    /// Dismissed automatically when the stream emits .registered. Always false in Demo mode.
     private var showRegistration: Bool {
+        guard appMode == .real else { return false }
         switch registrationState {
         case .some(.available), .some(.registering): return true
         default:                                     return false
         }
     }
 
-    /// `true` when no API key is stored in the Keychain yet.
-    @State private var showAPIKeySetup: Bool = !KeychainService.shared.hasAPIKey()
-
-    init() {
-        // MWDAT must be configured once before any other SDK call.
-        // Production config is read from Info.plist MWDAT dict:
-        //   MetaAppID        = 4755280994792511
-        //   ClientToken      = AR|...|...
-        //   TeamID           = F74TQ3S46Y
-        //   AppLinkURLScheme = https://alexfarfel.github.io/ClinicalAI/
-        do {
-            try Wearables.configure()
-            print("ClinicalAI ✅ Wearables.configure() succeeded")
-        } catch {
-            print("ClinicalAI ⚠️ Wearables.configure() failed: \(error)")
-            print("ClinicalAI ⚠️ Check Info.plist MWDAT dict and Secrets.xcconfig values.")
-        }
-    }
+    /// `true` when no API key is stored in the Keychain yet. Only meaningful (and only
+    /// ever set) in Real mode — Demo mode needs no key and never shows this sheet.
+    @State private var showAPIKeySetup: Bool = false
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
-                // ── Meta AI registration gate ─────────────────────────────────────
-                .sheet(isPresented: .constant(showRegistration)) {
-                    MetaAIRegistrationView(
-                        isRegistering: registrationState == .registering,
-                        onRegister: {
-                            print("ClinicalAI 🔑 'Set Up in Meta AI' tapped — registrationState = \(String(describing: registrationState))")
-                            Task {
-                                do {
-                                    print("ClinicalAI 🔑 Calling startRegistration()…")
-                                    try await Wearables.shared.startRegistration()
-                                    print("ClinicalAI 🔑 startRegistration() returned without error")
-                                } catch {
-                                    print("ClinicalAI 🔑 startRegistration() failed: \(error)")
-                                }
-                            }
-                        },
-                        onReset: {
-                            print("ClinicalAI 🔑 'Force Re-register' tapped — registrationState = \(String(describing: registrationState))")
-                            Task {
-                                do {
-                                    print("ClinicalAI 🔑 Calling startUnregistration()…")
-                                    try await Wearables.shared.startUnregistration()
-                                    print("ClinicalAI 🔑 startUnregistration() complete — calling startRegistration()…")
-                                    try await Wearables.shared.startRegistration()
-                                    print("ClinicalAI 🔑 startRegistration() returned without error after reset")
-                                } catch {
-                                    print("ClinicalAI 🔑 reset flow failed: \(error)")
-                                }
-                            }
-                        }
-                    )
+            Group {
+                if appMode == .notSet {
+                    LaunchChoiceView()
+                } else {
+                    mainContent
                 }
-                // ── API key gate ──────────────────────────────────────────────────
-                .sheet(isPresented: $showAPIKeySetup) {
-                    APIKeySetupView {
-                        showAPIKeySetup = false
-                    }
-                }
-                // ── Custom scheme handler (PRIMARY callback path) ─────────────────
-                // AppLinkURLScheme = com.farfelmed.ClinicalAI:// in the MWDAT dict.
-                // iOS matches this to CFBundleURLSchemes and delivers it here directly —
-                // no Safari round-trip, no Associated Domains lookup required.
-                .onOpenURL { url in
-                    print("ClinicalAI 🔗 onOpenURL (custom scheme): \(url)")
-                    Task {
-                        do {
-                            let handled = try await Wearables.shared.handleUrl(url)
-                            print("ClinicalAI 🔗 handleUrl returned: \(handled)")
-                        } catch {
-                            print("ClinicalAI 🔗 handleUrl failed for \(url): \(error)")
-                        }
-                    }
-                }
-                // ── Universal Link handler (fallback path) ────────────────────────
-                // Retained in case the Meta portal falls back to the https:// URL.
-                // The Associated Domains entitlement keeps this path valid.
-                .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { userActivity in
-                    guard let url = userActivity.webpageURL else { return }
-                    print("ClinicalAI 🔗 onContinueUserActivity (Universal Link): \(url)")
-                    Task {
-                        do {
-                            let handled = try await Wearables.shared.handleUrl(url)
-                            print("ClinicalAI 🔗 handleUrl returned: \(handled)")
-                        } catch {
-                            print("ClinicalAI 🔗 handleUrl failed for \(url): \(error)")
-                        }
-                    }
-                }
-                // ── Registration state observation ────────────────────────────────
-                // The stream emits the current state immediately on subscription,
-                // then on every change. Each emission is logged for debugging.
-                .task {
-                    for await state in Wearables.shared.registrationStateStream() {
-                        print("ClinicalAI 🔑 registrationState → \(state)")
-                        registrationState = state
-                    }
-                }
+            }
         }
+    }
+
+    // MARK: - Main content (post mode-choice)
+
+    private var mainContent: some View {
+        ContentView()
+            // ── Meta AI registration gate (Real mode only) ────────────────────
+            .sheet(isPresented: .constant(showRegistration)) {
+                MetaAIRegistrationView(
+                    isRegistering: registrationState == .registering,
+                    onRegister: {
+                        print("ClinicalAI 🔑 'Set Up in Meta AI' tapped — registrationState = \(String(describing: registrationState))")
+                        Task {
+                            do {
+                                print("ClinicalAI 🔑 Calling startRegistration()…")
+                                try await Wearables.shared.startRegistration()
+                                print("ClinicalAI 🔑 startRegistration() returned without error")
+                            } catch {
+                                print("ClinicalAI 🔑 startRegistration() failed: \(error)")
+                            }
+                        }
+                    },
+                    onReset: {
+                        print("ClinicalAI 🔑 'Force Re-register' tapped — registrationState = \(String(describing: registrationState))")
+                        Task {
+                            do {
+                                print("ClinicalAI 🔑 Calling startUnregistration()…")
+                                try await Wearables.shared.startUnregistration()
+                                print("ClinicalAI 🔑 startUnregistration() complete — calling startRegistration()…")
+                                try await Wearables.shared.startRegistration()
+                                print("ClinicalAI 🔑 startRegistration() returned without error after reset")
+                            } catch {
+                                print("ClinicalAI 🔑 reset flow failed: \(error)")
+                            }
+                        }
+                    }
+                )
+            }
+            // ── API key gate (Real mode only) ─────────────────────────────────
+            .sheet(isPresented: $showAPIKeySetup) {
+                APIKeySetupView {
+                    showAPIKeySetup = false
+                }
+            }
+            // ── Custom scheme handler (PRIMARY callback path, Real mode only) ─
+            // AppLinkURLScheme = com.farfelmed.ClinicalAI:// in the MWDAT dict.
+            // iOS matches this to CFBundleURLSchemes and delivers it here directly —
+            // no Safari round-trip, no Associated Domains lookup required.
+            .onOpenURL { url in
+                guard appMode == .real else { return }
+                print("ClinicalAI 🔗 onOpenURL (custom scheme): \(url)")
+                Task {
+                    do {
+                        let handled = try await Wearables.shared.handleUrl(url)
+                        print("ClinicalAI 🔗 handleUrl returned: \(handled)")
+                    } catch {
+                        print("ClinicalAI 🔗 handleUrl failed for \(url): \(error)")
+                    }
+                }
+            }
+            // ── Universal Link handler (fallback path, Real mode only) ───────
+            // Retained in case the Meta portal falls back to the https:// URL.
+            // The Associated Domains entitlement keeps this path valid.
+            .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { userActivity in
+                guard appMode == .real, let url = userActivity.webpageURL else { return }
+                print("ClinicalAI 🔗 onContinueUserActivity (Universal Link): \(url)")
+                Task {
+                    do {
+                        let handled = try await Wearables.shared.handleUrl(url)
+                        print("ClinicalAI 🔗 handleUrl returned: \(handled)")
+                    } catch {
+                        print("ClinicalAI 🔗 handleUrl failed for \(url): \(error)")
+                    }
+                }
+            }
+            // ── Real-mode setup, restarted whenever appMode changes ───────────
+            // task(id:) cancels and restarts this whenever appMode flips — this is what
+            // makes "switch Demo → Real mid-session" configure the SDK and show the
+            // right gates at the moment of the switch, not just at next launch.
+            // In Demo mode this task returns immediately and touches NOTHING in
+            // MWDATCore — not even Wearables.shared — satisfying the Demo-mode
+            // no-MWDAT-at-runtime invariant.
+            .task(id: appMode) {
+                guard appMode == .real else { return }
+                AppServices.shared.configureWearablesIfNeeded()
+                showAPIKeySetup = !KeychainService.shared.hasAPIKey()
+                for await state in Wearables.shared.registrationStateStream() {
+                    print("ClinicalAI 🔑 registrationState → \(state)")
+                    registrationState = state
+                }
+            }
     }
 }
 

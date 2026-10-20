@@ -22,6 +22,12 @@
 // • DeviceSession.stateStream() → AsyncStream<DeviceSessionState>
 //   DeviceSessionState cases: .idle .starting .started .paused .stopping .stopped
 // • DeviceSession.addStream(config:) throws(DeviceSessionError) → Stream?
+//   IMPORTANT: succeeds only once the session has reached .started. start() is
+//   synchronous but only kicks off the BLE handshake — .started arrives later via
+//   stateStream(). Calling addStream() before that returns nil ("no camera capability
+//   on this session"). createSession() has NO capabilities/streamTypes parameter —
+//   capabilities are always attached after the fact via addStream/addCamera, once
+//   .started is confirmed. See waitForSessionStarted() and connect(to:) below.
 // • Stream.start()           async, non-throwing
 // • Stream.stop()            async, non-throwing
 // • Stream.capturePhoto(format:) → Bool   @discardableResult — NOT throwing
@@ -506,8 +512,22 @@ final class GlassesService: GlassesServiceProtocol {
             }
             deviceSession = session
 
-            // Observe session state so we can mirror it to connectionStatus.
-            // Start the listener BEFORE calling session.start() so no events are missed.
+            // session.start() is SYNCHRONOUS (throws DeviceSessionError), not async —
+            // but it only *initiates* the BLE handshake. The session does not actually
+            // reach .started until the device confirms it, which arrives asynchronously
+            // via stateStream(). addStream(config:) requires the session to already be
+            // in .started — calling it any earlier returns nil ("no camera capability on
+            // this session"). There is no capabilities/streamTypes parameter on
+            // createSession() itself; per Meta's docs, capabilities are only attached
+            // after the session is confirmed started. See:
+            // https://wearables.developer.meta.com/llms.txt?full=true
+            try session.start()
+
+            // Block here until the session is CONFIRMED .started (or bail out on
+            // .stopped / a timeout) before touching addStream(config:).
+            try await waitForSessionStarted(session)
+
+            // Now observe ongoing state changes (pause/stop) for the life of the session.
             sessionStateTask?.cancel()
             sessionStateTask = Task { [weak self] in
                 for await state in session.stateStream() {
@@ -525,10 +545,8 @@ final class GlassesService: GlassesServiceProtocol {
                 }
             }
 
-            // session.start() is SYNCHRONOUS (throws DeviceSessionError), not async.
-            try session.start()
-
-            // Attach the camera stream for live preview and photo capture.
+            // Attach the camera stream for live preview and photo capture. Safe now —
+            // the session is confirmed .started.
             try await setupCameraStream(on: session)
 
             // Belt-and-suspenders: also set status here in case stateStream fires late.
@@ -587,13 +605,21 @@ final class GlassesService: GlassesServiceProtocol {
         return stream
     }
 
+    /// Stops ambient audio capture and fully deactivates AVAudioSession.
+    ///
+    /// AVAudioSession supports only one active category configuration at a time. This
+    /// method's `setActive(false)` call is why EncounterViewModel.endEncounter() calls
+    /// this BEFORE transcription/note generation begin — by the time Voice Consult can
+    /// activate its own `.playAndRecord` session (post-encounter, from NoteView), this
+    /// deactivation happened seconds/minutes earlier, with no chance of the two sessions
+    /// racing for the same audio hardware.
     func stopAudioCapture() {
         audioEngine?.inputNode.removeTap(onBus: 0)
         audioEngine?.stop()
         audioEngine = nil
         audioContinuation?.finish()
         audioContinuation = nil
-        // Release the Bluetooth audio route so other apps can use it.
+        // Release the Bluetooth audio route so other apps (and Voice Consult, later) can use it.
         try? AVAudioSession.sharedInstance().setActive(
             false, options: .notifyOthersOnDeactivation
         )
@@ -651,6 +677,50 @@ final class GlassesService: GlassesServiceProtocol {
         try await wearables.startUnregistration()
     }
 
+    // MARK: - Private: session lifecycle
+
+    /// Suspends until `session.stateStream()` reports `.started`, throws if the session
+    /// reaches `.stopped` first (handshake failed), or throws after `timeoutSeconds`.
+    ///
+    /// Why this exists: `DeviceSession.start()` is synchronous but only *kicks off* the
+    /// BLE handshake — per Meta's docs (https://wearables.developer.meta.com/llms.txt?full=true),
+    /// `addStream(config:)`/`addCamera(config:)` only succeed once the session has
+    /// actually reached `.started`, which is reported asynchronously via `stateStream()`.
+    /// Calling `addStream` any earlier silently returns nil. This mirrors the SDK's own
+    /// documented pattern:
+    ///   try session.start()
+    ///   for await state in session.stateStream() { if state == .started { break } }
+    private func waitForSessionStarted(
+        _ session: DeviceSession,
+        timeoutSeconds: UInt64 = 10
+    ) async throws {
+        print("ClinicalAI 🔌 waitForSessionStarted: waiting for .started…")
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for await state in session.stateStream() {
+                    print("ClinicalAI 🔌 waitForSessionStarted observed state: \(state)")
+                    switch state {
+                    case .started:
+                        return
+                    case .stopped:
+                        throw GlassesServiceError.connectionTimeout
+                    default:
+                        continue
+                    }
+                }
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(timeoutSeconds))
+                print("ClinicalAI 🔌 waitForSessionStarted: timed out after \(timeoutSeconds)s")
+                throw GlassesServiceError.connectionTimeout
+            }
+            // Whichever finishes first wins: .started (success), .stopped, or timeout.
+            try await group.next()
+            group.cancelAll()
+        }
+        print("ClinicalAI 🔌 waitForSessionStarted: session confirmed .started")
+    }
+
     // MARK: - Private: camera stream
 
     private func setupCameraStream(on session: DeviceSession) async throws {
@@ -665,12 +735,15 @@ final class GlassesService: GlassesServiceProtocol {
             frameRate: 15
         )
 
-        // addStream(config:) returns Stream? and throws DeviceSessionError.
+        // addStream(config:) returns Stream? and throws DeviceSessionError. By the time we
+        // get here the caller (connect(to:)) has already awaited waitForSessionStarted(),
+        // so the session is confirmed .started — the precondition the docs describe for
+        // addStream to succeed. A nil result at this point means the *device itself* has
+        // no camera capability (not a timing issue), so we proceed without camera.
+        // cameraStream stays nil, so every future capturePhoto() call will throw
+        // .notConnected — this log is the only signal that will ever explain why.
         guard let stream = try session.addStream(config: config) else {
-            // No camera capability available on this session — proceed without camera.
-            // cameraStream stays nil, so every future capturePhoto() call will throw
-            // .notConnected — this log is the only signal that will ever explain why.
-            print("ClinicalAI 📸 setupCameraStream: session.addStream(config:) returned nil — no camera capability on this session. cameraStream will remain nil.")
+            print("ClinicalAI 📸 setupCameraStream: session.addStream(config:) returned nil even though the session is .started — this device has no camera capability. cameraStream will remain nil.")
             return
         }
         cameraStream = stream
@@ -810,17 +883,23 @@ final class GlassesService: GlassesServiceProtocol {
 
 // MARK: - Mock Implementation
 
-/// Simulates glasses behaviour so the entire app can be built and run without hardware.
+/// Drives Demo Mode (see AppServices.swift) and is also usable for Previews/tests.
+///
+/// ## Device
+/// Surfaces a single device named "Demo Glasses" that connects in about a second —
+/// fast enough to feel instant, slow enough to show the connecting UI briefly so the
+/// flow reads the same as the real connection sequence.
 ///
 /// ## Audio
-/// Yields 100 ms of near-silent 16 kHz mono PCM every 100 ms so the speech-to-text
-/// pipeline can be exercised. For more realistic testing, replace `makeSimulatedAudioData()`
-/// with a real PCM file read from the app bundle.
+/// Demo Mode doesn't transcribe audio at all — EncounterViewModel streams
+/// `DemoContent.transcriptScript` directly into the UI instead (see
+/// `EncounterViewModel.startDemoTranscriptStreaming()`). `startAudioCapture()` here
+/// just returns an already-finished stream so the protocol contract is still satisfied.
 ///
 /// ## Photos
-/// Tries to load an image named **"MockExamFinding"** from the asset catalog.
-/// To use a realistic test image, add a JPEG or PNG with that name to `Assets.xcassets`.
-/// Falls back to a generated teal checkerboard placeholder when the asset is absent.
+/// Cycles through the three bundled placeholder exam illustrations named in
+/// `DemoContent.examPhotoAssetNames` ("DemoPhotoKnee", "DemoPhotoWound", "DemoPhotoRash"),
+/// each added to `Assets.xcassets`.
 @Observable
 class MockGlassesService: GlassesServiceProtocol {
 
@@ -832,20 +911,20 @@ class MockGlassesService: GlassesServiceProtocol {
     // ── Private state ─────────────────────────────────────────────────────────────
 
     private var audioContinuation: AsyncStream<AudioChunk>.Continuation?
-    private var audioTask: Task<Void, Never>?
 
-    /// Long-lived hardware event stream. Created in `init()`; never replaced.
+    /// Long-lived hardware event stream. Created in `init()`; never replaced. Demo Mode
+    /// never emits anything on it — findings are captured by the physician tapping
+    /// "Capture Exam Finding", exactly like the real on-screen path — but the stream
+    /// still needs to exist so EncounterViewModel's subscription loop has something to await.
     private(set) var hardwareEvents: AsyncStream<GlassesHardwareEvent>
     private var hardwareEventContinuation: AsyncStream<GlassesHardwareEvent>.Continuation?
 
-    /// Background task that emits simulated hardware events on a fixed schedule.
-    /// Started in `connect(to:)`, cancelled in `disconnect()`.
-    private var hardwareEventTask: Task<Void, Never>?
+    /// Which bundled demo photo `capturePhoto()` returns next; cycles through all three.
+    private var nextPhotoIndex = 0
 
-    /// Canned device list surfaced after `startDiscovery()` completes its simulated scan.
+    /// Single canned device surfaced after `startDiscovery()` completes its simulated scan.
     private let simulatedDevices: [GlassesDevice] = [
-        GlassesDevice(id: UUID(), name: "Ray-Ban Meta Studio (Mock)", signalStrength: -52),
-        GlassesDevice(id: UUID(), name: "Ray-Ban Meta Wayfarer (Mock)", signalStrength: -71),
+        GlassesDevice(id: UUID(), name: "Demo Glasses", signalStrength: -46),
     ]
 
     // ── Lifecycle ─────────────────────────────────────────────────────────────────
@@ -861,26 +940,23 @@ class MockGlassesService: GlassesServiceProtocol {
     func startDiscovery() async throws {
         discoveredDevices = []
         connectionStatus = .scanning
-        // Simulate the 1–3 s a real Bluetooth scan typically takes.
-        try await Task.sleep(for: .seconds(2))
+        // Quick but perceptible — long enough to show the scanning UI briefly.
+        try await Task.sleep(for: .milliseconds(400))
         discoveredDevices = simulatedDevices
     }
 
     func connect(to device: GlassesDevice) async throws {
         connectionStatus = .connecting
-        // Simulate SDK handshake latency.
-        try await Task.sleep(for: .milliseconds(900))
+        // "Connects after about 1 second" — see Demo Mode spec.
+        try await Task.sleep(for: .seconds(1))
         connectionStatus = .connected
-        // Begin emitting simulated hardware events so the encounter flow can be
-        // exercised end-to-end in the simulator without physical glasses.
-        startHardwareEventSimulation()
     }
 
     func disconnect() {
         stopAudioCapture()
-        stopHardwareEventSimulation()
         discoveredDevices = []
         connectionStatus = .disconnected
+        nextPhotoIndex = 0
     }
 
     func startAudioCapture() async throws -> AsyncStream<AudioChunk> {
@@ -888,30 +964,15 @@ class MockGlassesService: GlassesServiceProtocol {
             throw GlassesServiceError.notConnected
         }
         stopAudioCapture()
-
+        // Demo Mode streams its transcript directly (see EncounterViewModel); no
+        // audio chunks are ever needed, so return an already-finished stream.
         let (stream, continuation) = AsyncStream.makeStream(of: AudioChunk.self)
         audioContinuation = continuation
-
-        audioTask = Task { [weak self] in
-            while !Task.isCancelled {
-                if let self {
-                    continuation.yield(AudioChunk(
-                        data: self.makeSimulatedAudioData(),
-                        timestamp: Date(),
-                        durationMs: 100
-                    ))
-                }
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-            continuation.finish()
-        }
-
+        continuation.finish()
         return stream
     }
 
     func stopAudioCapture() {
-        audioTask?.cancel()
-        audioTask = nil
         audioContinuation?.finish()
         audioContinuation = nil
     }
@@ -923,78 +984,17 @@ class MockGlassesService: GlassesServiceProtocol {
         // Simulate the shutter-to-transfer delay.
         try await Task.sleep(for: .milliseconds(500))
 
-        if let image = UIImage(named: "MockExamFinding"),
-           let jpeg = image.jpegData(compressionQuality: 0.8) {
-            return jpeg
-        }
-        return makePlaceholderImageData()
-    }
-
-    // ── Hardware event simulation ─────────────────────────────────────────────────
-
-    /// Starts a repeating task that emits simulated hardware events.
-    ///
-    /// ## Simulated schedule (repeats indefinitely)
-    /// | Elapsed | Event                | Default action         |
-    /// |---------|----------------------|------------------------|
-    /// | +8 s    | cameraButtonPressed  | captureExamFinding     |
-    /// | +16 s   | sideDoubleTap        | captureExamFinding     |
-    /// | +24 s   | cameraButtonPressed  | captureExamFinding     |
-    /// | +32 s   | sideSingleTap        | startRecording         |
-    /// | +40 s   | longPressSide        | stopRecording          |
-    /// | +48 s   | voiceCommandDetected | captureExamFinding     |
-    private func startHardwareEventSimulation() {
-        stopHardwareEventSimulation()
-
-        let eventCycle: [GlassesHardwareEvent] = [
-            .cameraButtonPressed,
-            .sideDoubleTap,
-            .cameraButtonPressed,
-            .sideSingleTap,
-            .longPressSide,
-            .voiceCommandDetected("capture finding"),
+        let assetName = DemoContent.examPhotoAssetNames[
+            nextPhotoIndex % DemoContent.examPhotoAssetNames.count
         ]
-        let intervalSeconds: Double = 8
+        nextPhotoIndex += 1
 
-        hardwareEventTask = Task { [weak self] in
-            var index = 0
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(intervalSeconds))
-                guard let self, !Task.isCancelled else { break }
-                hardwareEventContinuation?.yield(eventCycle[index])
-                index = (index + 1) % eventCycle.count
-            }
+        guard let image = UIImage(named: assetName),
+              let jpeg = image.jpegData(compressionQuality: 0.85) else {
+            throw GlassesServiceError.photoCaptureFailed(
+                "Bundled demo asset \"\(assetName)\" is missing from Assets.xcassets."
+            )
         }
-    }
-
-    private func stopHardwareEventSimulation() {
-        hardwareEventTask?.cancel()
-        hardwareEventTask = nil
-    }
-
-    // ── Private helpers ───────────────────────────────────────────────────────────
-
-    private func makeSimulatedAudioData() -> Data {
-        let sampleCount = 1_600
-        var samples = [Int16](repeating: 0, count: sampleCount)
-        for i in 0..<sampleCount { samples[i] = Int16.random(in: -12...12) }
-        return samples.withUnsafeBytes { Data($0) }
-    }
-
-    private func makePlaceholderImageData() -> Data {
-        let size = CGSize(width: 200, height: 200)
-        let renderer = UIGraphicsImageRenderer(size: size)
-        return renderer.jpegData(withCompressionQuality: 0.8) { ctx in
-            UIColor.systemTeal.withAlphaComponent(0.55).setFill()
-            ctx.fill(CGRect(origin: .zero, size: size))
-            UIColor.white.withAlphaComponent(0.65).setFill()
-            let tile: CGFloat = 50
-            for row in 0..<4 {
-                for col in 0..<4 where (row + col).isMultiple(of: 2) {
-                    ctx.fill(CGRect(x: CGFloat(col) * tile, y: CGFloat(row) * tile,
-                                   width: tile, height: tile))
-                }
-            }
-        }
+        return jpeg
     }
 }
