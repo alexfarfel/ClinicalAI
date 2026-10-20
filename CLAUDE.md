@@ -1,5 +1,37 @@
 # ClinicalAI
 
+## Demo vs. Real mode (TestFlight session)
+- `AppMode` (notSet / demo / real) is persisted via `@AppStorage(AppMode.storageKey)`.
+  First launch shows `LaunchChoiceView` ("Try Demo" / "Connect Glasses"); `SettingsView`
+  lets the physician switch later.
+- `AppServices.shared` (Services/AppServices.swift) is the ONLY place that resolves the
+  glasses/LLM service pair or calls `Wearables.configure()`. Nothing else should ever
+  construct `GlassesService()`/`LLMService()`/`MockGlassesService()`/`MockLLMService()`
+  directly — every View reads `AppServices.shared.glassesService` /
+  `AppServices.shared.llmService` so the app can never run real glasses against the mock
+  LLM or vice versa.
+- **`Wearables.configure()` is lazy, NOT called at app init.** It only runs the first
+  time `AppServices.shared.mode` becomes `.real` (guarded by `didConfigureWearables`, so
+  it only ever fires once per process even across repeated mode switches). Demo mode
+  must launch cleanly with no Meta AI app installed and no glasses paired — do not
+  reintroduce an eager `Wearables.configure()` call in `ClinicalAIApp.init()`. The
+  Meta registration gate, the `onOpenURL`/Universal Link handlers, and the
+  `registrationStateStream()` subscription in `ClinicalAIApp` are all guarded by
+  `appMode == .real` for the same reason.
+- Demo Mode content (scripted transcript, 3 bundled exam photos, canned SOAP note,
+  scripted Voice Consult turns) lives in one file: `Services/DemoContent.swift`. Demo
+  Mode makes zero network calls and needs no API key — `MockGlassesService` never
+  touches MWDAT, and `VoiceConsultationViewModel`'s `demoScript` path bypasses both
+  SFSpeechRecognizer and `llmService` entirely (scripted text streamed locally, read
+  aloud with the on-device `AVSpeechSynthesizer`).
+- `EncounterViewModel(isDemoMode:)` controls whether `startRecording()`/`endEncounter()`
+  stream `DemoContent.transcriptScript` into `liveTranscript` or run the real
+  audio-capture → `transcribeAudio()` pipeline.
+- `.demoBanner()` (App/DemoBanner.swift) shows the "DEMO · simulated patient, no real
+  data" strip. Apply it to any new top-level screen or sheet reachable while in Demo
+  mode — sheets open a separate presentation context and don't inherit an ancestor's
+  `safeAreaInset`, so it has to be applied again inside each one.
+
 ## Current Status (update this each session)
 - Prompts 1-7 COMPLETE + audio/photo/note-gen + voice consult
 - Pre-encounter consent sheet with timestamp added
