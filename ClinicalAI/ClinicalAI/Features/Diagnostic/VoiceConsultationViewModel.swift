@@ -94,6 +94,12 @@ final class VoiceConsultationViewModel {
     private let note: ClinicalNote
     private let llmService: any LLMServiceProtocol
 
+    /// Demo Mode only: scripted (question, answer) turns. When non-nil, `toggleListening()`
+    /// drives a fully scripted interaction instead of real microphone capture — no
+    /// SFSpeechRecognizer, no network call, no API key. See `handleDemoToggle(_:)`.
+    private let demoScript: [(question: String, answer: String)]?
+    private var demoScriptIndex = 0
+
     // MARK: - Observable state (read by VoiceConsultationView)
 
     /// Current interaction phase — drives every UI transition in VoiceConsultationView.
@@ -162,11 +168,13 @@ final class VoiceConsultationViewModel {
     init(
         session: EncounterSession,
         note: ClinicalNote,
-        llmService: any LLMServiceProtocol = MockLLMService()
+        llmService: any LLMServiceProtocol = MockLLMService(),
+        demoScript: [(question: String, answer: String)]? = nil
     ) {
         self.session    = session
         self.note       = note
         self.llmService = llmService
+        self.demoScript = demoScript
 
         // Wire the AVSpeechSynthesizer delegate shim so we know when utterances finish.
         synthesizer.delegate = synthDelegate
@@ -249,12 +257,85 @@ final class VoiceConsultationViewModel {
     /// Toggles the mic: idle → start listening; listening → stop and send; speaking → interrupt.
     ///
     /// Called by both the on-screen mic button and the glasses side-tap notification.
+    /// Demo Mode (`demoScript != nil`) routes through `handleDemoToggle(_:)` instead —
+    /// no real microphone, no SFSpeechRecognizer, no network call.
     func toggleListening() async {
+        if let demoScript, !demoScript.isEmpty {
+            await handleDemoToggle(demoScript)
+            return
+        }
         switch consultState {
         case .idle:      await startListening()
         case .listening: await stopAndSend()
         case .speaking:  interrupt()
         case .thinking:  break  // can't interrupt before the first token arrives
+        }
+    }
+
+    // MARK: - Private: Demo Mode scripted interaction
+
+    /// Drives one scripted turn per tap, cycling through `demoScript`:
+    ///   idle      → "speaks" the next scripted question into `liveTranscript`, then sends it
+    ///   listening → cancel (physician tapped again before the simulated question finished)
+    ///   speaking/thinking → interrupt, same as the real path
+    private func handleDemoToggle(_ script: [(question: String, answer: String)]) async {
+        switch consultState {
+        case .idle:
+            let turn = script[demoScriptIndex % script.count]
+            demoScriptIndex += 1
+            consultState = .listening
+            liveTranscript = ""
+            for word in turn.question.split(separator: " ") {
+                guard consultState == .listening else { return }
+                liveTranscript += liveTranscript.isEmpty ? String(word) : " " + word
+                try? await Task.sleep(for: .milliseconds(90))
+            }
+            try? await Task.sleep(for: .milliseconds(400))
+            guard consultState == .listening else { return }
+            liveTranscript = ""
+            consultState = .idle
+            await sendDemoAnswer(question: turn.question, answer: turn.answer)
+        case .listening:
+            consultState = .idle
+        case .speaking, .thinking:
+            interrupt()
+        }
+    }
+
+    /// Mirrors `sendToClaud(question:)` but streams a canned answer locally instead of
+    /// calling `llmService` — guarantees zero network calls in Demo Mode regardless of
+    /// which `LLMServiceProtocol` conformer happens to be injected.
+    private func sendDemoAnswer(question: String, answer: String) async {
+        messages.append(VoiceConsultMessage(role: "user", text: question))
+        consultState           = .thinking
+        streamingResponseText  = ""
+        pendingUtteranceBuffer = ""
+        streamingComplete      = false
+
+        streamingTask = Task { [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, self.consultState == .thinking else { return }
+            self.consultState = .speaking
+
+            for token in answer.components(separatedBy: " ") {
+                guard !Task.isCancelled else { break }
+                try? await Task.sleep(for: .milliseconds(40))
+                self.streamingResponseText  += token + " "
+                self.pendingUtteranceBuffer += token + " "
+                self.drainCompletedSentences()
+            }
+            guard !Task.isCancelled else { return }
+
+            let tail = self.pendingUtteranceBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty {
+                self.speakImmediate(tail)
+                self.pendingUtteranceBuffer = ""
+            }
+            self.streamingComplete = true
+            if !self.synthesizer.isSpeaking {
+                self.finalizeResponse()
+            }
         }
     }
 
@@ -533,7 +614,10 @@ final class VoiceConsultationViewModel {
         if handsFreeModeEnabled {
             Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(600))
-                await self?.startListening()
+                // Demo Mode must never fall through to the real mic path here —
+                // route back through toggleListening() so a demoScript (if any) keeps
+                // driving the scripted turns instead of starting SFSpeechRecognizer.
+                await self?.toggleListening()
             }
         }
     }

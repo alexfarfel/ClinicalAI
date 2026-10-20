@@ -53,11 +53,16 @@ struct VoiceConsultationView: View {
     ///              (from NoteView's "Discuss with AI" button), so this is always
     ///              available — Claude opens the conversation grounded in the actual
     ///              reviewed assessment and plan, not a live half-blind transcript.
+    ///
+    /// The LLM service and (in Demo Mode) the scripted turns both come from
+    /// `AppServices.shared` — never constructed directly here. See AppServices.swift.
     init(session: EncounterSession, note: ClinicalNote) {
+        let services = AppServices.shared
         _viewModel = State(wrappedValue: VoiceConsultationViewModel(
             session: session,
             note: note,
-            llmService: LLMService()
+            llmService: services.llmService,
+            demoScript: services.mode == .demo ? DemoContent.voiceConsultScript : nil
         ))
     }
 

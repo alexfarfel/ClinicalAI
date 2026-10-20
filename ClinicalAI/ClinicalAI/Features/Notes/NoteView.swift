@@ -53,8 +53,16 @@ struct NoteView: View {
 
     // MARK: - Init
 
+    /// `llmService` comes from `AppServices.shared` so "Regenerate Note" uses the same
+    /// service pair as the rest of the app — never constructed directly here. Previously
+    /// this always defaulted to `MockLLMService()` regardless of mode (a pre-existing gap:
+    /// Regenerate silently never called the real API in Real mode).
     init(note: ClinicalNote, session: EncounterSession) {
-        _viewModel = State(wrappedValue: NoteViewModel(note: note, session: session))
+        _viewModel = State(wrappedValue: NoteViewModel(
+            note: note,
+            session: session,
+            llmService: AppServices.shared.llmService
+        ))
     }
 
     // MARK: - Body

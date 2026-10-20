@@ -756,104 +756,27 @@ final class LLMService: LLMServiceProtocol {
 
 // MARK: - MockLLMService
 
-/// Development-only implementation that returns hardcoded data without hitting the API.
+/// Drives Demo Mode's note generation and transcription (see AppServices.swift), and
+/// also used in Xcode Previews / anywhere a real API key shouldn't be required.
 ///
-/// Use this in:
-///   - Xcode Previews (no API key needed in the simulator).
-///   - Unit tests (fast, deterministic, free).
-///   - UI walkthroughs when demonstrating the app to non-medical stakeholders.
-///
-/// The note reflects a realistic community-acquired pneumonia case so reviewers can
-/// evaluate the note format and layout with clinically meaningful content.
+/// `generateNote` and `transcribeAudio` return the fixed Demo Mode scenario from
+/// `DemoContent` (Maria Chen — knee injury, shin abrasion, forearm rash) so the note the
+/// physician reviews always matches the three bundled demo exam photos.
 class MockLLMService: LLMServiceProtocol {
 
     func generateNote(from session: EncounterSession) async throws -> ClinicalNote {
         // Simulate the 3–8 s that a real API call takes so UI loading states can be tested.
         try await Task.sleep(for: .seconds(2))
-
-        let rawJSON = """
-        {
-          "chiefComplaint": "Productive cough, fever, and right-sided chest pain for 3 days",
-          "historyOfPresentIllness": "Mr. J.D. is a 52-year-old male with a history of type 2 \
-        diabetes mellitus who presents with a 3-day history of productive cough with yellow-green \
-        sputum, subjective fever measured at 38.9°C at home, and right-sided pleuritic chest pain \
-        that worsens with deep inspiration. He reports associated fatigue and markedly decreased \
-        appetite. He denies hemoptysis, orthopnea, or lower extremity edema. He completed a course \
-        of antibiotics for an upper respiratory infection approximately 6 weeks ago. No sick contacts \
-        identified. He is a former smoker with a 15 pack-year history, quit 8 years ago.",
-          "physicalExamFindings": "Vital signs: Temperature 38.6°C, HR 98 bpm, BP 138/84 mmHg, \
-        RR 20 breaths/min, O2 saturation 95% on room air. General: Alert and oriented ×3, in mild \
-        respiratory distress. Pulmonary: Dullness to percussion over the right lower lobe posteriorly. \
-        Tactile fremitus increased at the right lower lobe. Auscultation reveals crackles and bronchial \
-        breath sounds in the right lower lobe; left lung fields clear. Visual exam image demonstrates \
-        right-sided reduced excursion consistent with splinting. Cardiac: Regular rate and rhythm, no \
-        murmurs or gallops. Skin: Mild diaphoresis noted.",
-          "assessment": "1. Community-acquired pneumonia (CAP), right lower lobe — CURB-65 score \
-        1 (age ≥65 not met; urea pending; RR 20; BP within normal limits; not confused); low severity, \
-        outpatient management appropriate.\n2. Type 2 diabetes mellitus — unrelated to acute presentation; \
-        monitor for hyperglycemia during illness.",
-          "plan": "1. Amoxicillin-clavulanate 875/125 mg PO twice daily × 5 days.\n\
-        2. Azithromycin 500 mg PO Day 1, then 250 mg PO Days 2–5 for atypical organism coverage.\n\
-        3. Acetaminophen 1000 mg PO every 6 hours as needed for fever and pain.\n\
-        4. Encourage oral hydration, target 2–3 L per day.\n\
-        5. Follow-up in 48–72 hours or sooner if symptoms worsen or O2 saturation drops below 92%.\n\
-        6. Return precautions: worsening dyspnea, hemoptysis, altered mental status → Emergency Department.\n\
-        7. Chest X-ray follow-up in 6 weeks to confirm clearance and rule out underlying mass."
-        }
-        """
-
-        return ClinicalNote(
-            id: UUID(),
-            encounterSessionId: session.id,
-            generatedAt: Date(),
-            chiefComplaint: "Productive cough, fever, and right-sided chest pain for 3 days",
-            historyOfPresentIllness: """
-                Mr. J.D. is a 52-year-old male with a history of type 2 diabetes mellitus \
-                who presents with a 3-day history of productive cough with yellow-green sputum, \
-                subjective fever measured at 38.9°C at home, and right-sided pleuritic chest pain \
-                that worsens with deep inspiration. He reports associated fatigue and markedly \
-                decreased appetite. He denies hemoptysis, orthopnea, or lower extremity edema. \
-                He completed a course of antibiotics for an upper respiratory infection \
-                approximately 6 weeks ago. No sick contacts identified. He is a former smoker \
-                with a 15 pack-year history, quit 8 years ago.
-                """,
-            physicalExamFindings: """
-                Vital signs: Temperature 38.6°C, HR 98 bpm, BP 138/84 mmHg, RR 20 breaths/min, \
-                O2 saturation 95% on room air. General: Alert and oriented ×3, in mild respiratory \
-                distress. Pulmonary: Dullness to percussion over the right lower lobe posteriorly. \
-                Tactile fremitus increased at the right lower lobe. Auscultation reveals crackles \
-                and bronchial breath sounds in the right lower lobe; left lung fields clear. \
-                Visual exam image demonstrates right-sided reduced excursion consistent with splinting. \
-                Cardiac: Regular rate and rhythm, no murmurs or gallops. Skin: Mild diaphoresis.
-                """,
-            assessment: """
-                1. Community-acquired pneumonia (CAP), right lower lobe — CURB-65 score 1 \
-                (age ≥65 not met; urea pending; RR 20; BP within normal limits; not confused); \
-                low severity, outpatient management appropriate.
-                2. Type 2 diabetes mellitus — unrelated to acute presentation; monitor for \
-                hyperglycemia during illness.
-                """,
-            plan: """
-                1. Amoxicillin-clavulanate 875/125 mg PO twice daily × 5 days.
-                2. Azithromycin 500 mg PO Day 1, then 250 mg PO Days 2–5 (atypical coverage).
-                3. Acetaminophen 1000 mg PO every 6 hours as needed for fever and pain.
-                4. Encourage oral hydration, target 2–3 L per day.
-                5. Follow-up in 48–72 hours or sooner if symptoms worsen or O2 saturation \
-                drops below 92%.
-                6. Return precautions: worsening dyspnea, hemoptysis, altered mental status \
-                → Emergency Department.
-                7. Chest X-ray follow-up in 6 weeks to confirm clearance and rule out \
-                underlying mass.
-                """,
-            rawJSON: rawJSON,
-            isEdited: false
-        )
+        return DemoContent.soapNote(sessionId: session.id)
     }
 
     func transcribeAudio(_ audioData: Data) async throws -> String {
-        // Return a plausible mock transcript so the note-generation prompt has something to work with.
+        // Demo Mode normally bypasses this entirely (EncounterViewModel streams
+        // DemoContent.transcriptScript directly into the UI and writes
+        // DemoContent.fullTranscript straight into the session). This exists so the
+        // method still returns something sensible if ever called directly, e.g. in a test.
         try await Task.sleep(for: .milliseconds(800))
-        return "Patient presents with productive cough, fever of 38.9 degrees Celsius, and right-sided pleuritic chest pain for three days. He denies hemoptysis. He is a former smoker, quit eight years ago. On exam, decreased breath sounds at the right lower lobe with crackles."
+        return DemoContent.fullTranscript
     }
 
     func streamDiagnosticConsultation(

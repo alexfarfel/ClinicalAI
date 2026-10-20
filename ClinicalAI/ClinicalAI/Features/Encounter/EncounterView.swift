@@ -13,8 +13,9 @@
 // Hardware button presses and on-screen taps call the same ViewModel methods,
 // so behavior is identical regardless of input source.
 //
-// Production: EncounterViewModel() uses GlassesService (real MWDAT SDK) by default.
-// For Previews/simulator, pass EncounterViewModel(glassesService: MockGlassesService()).
+// Service pair: resolved once, at init, from AppServices.shared — the single place that
+// decides Demo vs. Real (see AppServices.swift). Never construct GlassesService()/
+// LLMService() or their Mock counterparts directly here.
 
 import SwiftUI
 import UIKit
@@ -24,19 +25,19 @@ import UIKit
 struct EncounterView: View {
 
     /// The ViewModel is owned here (not in a parent) so its lifecycle matches the view.
-    /// GlassesService() and LLMService() are passed explicitly so the real MWDAT SDK and
-    /// real Claude API are used in production — the ViewModel's init defaults to the Mock
-    /// services, which are for Previews/tests only.
-    /// EncounterView is implicitly @MainActor so GlassesService() (also @MainActor) is valid here.
+    /// EncounterView is implicitly @MainActor so AppServices.shared (also @MainActor) is
+    /// valid to read here at init time.
     @State private var viewModel = EncounterViewModel(
-        glassesService: GlassesService(),
-        llmService: LLMService()
+        glassesService: AppServices.shared.glassesService,
+        llmService: AppServices.shared.llmService,
+        isDemoMode: AppServices.shared.mode == .demo
     )
 
     // ── View-only state ───────────────────────────────────────────────────────────
     @State private var showAnnotationSheet = false
     @State private var annotationText = ""
     @State private var showHardwareMapping = false
+    @State private var showSettings = false
     @State private var showNoteView = false
     @State private var showFlash = false
 
@@ -74,7 +75,8 @@ struct EncounterView: View {
             // ── Sheets ────────────────────────────────────────────────────────────
             .sheet(isPresented: $showConsentSheet) { consentSheet }
             .sheet(isPresented: $showAnnotationSheet) { annotationSheet }
-            .sheet(isPresented: $showHardwareMapping) { HardwareMappingView() }
+            .sheet(isPresented: $showHardwareMapping) { HardwareMappingView().demoBanner() }
+            .sheet(isPresented: $showSettings) { SettingsView() }
             // ── Navigation ────────────────────────────────────────────────────────
             // Pass both the note and session — NoteViewModel needs the session
             // to show exam-finding thumbnails and to support note regeneration.
@@ -219,6 +221,12 @@ struct EncounterView: View {
                     AnimatedWaveformView(isAnimating: viewModel.state == .recording)
                         .padding(.horizontal, 24)
 
+                    // ── Live transcript (Demo Mode only — see EncounterViewModel) ──
+                    if !viewModel.liveTranscript.isEmpty {
+                        liveTranscriptView
+                            .padding(.horizontal, 20)
+                    }
+
                     // ── Captured findings row ─────────────────────────────────────
                     if let findings = viewModel.currentSession?.examFindings, !findings.isEmpty {
                         findingsRow(findings)
@@ -240,6 +248,27 @@ struct EncounterView: View {
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 16)
+        }
+    }
+
+    // MARK: - Live transcript (Demo Mode)
+
+    private var liveTranscriptView: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Transcript")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            ScrollView {
+                Text(viewModel.liveTranscript)
+                    .font(.callout)
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 140)
+            .padding(10)
+            .background(Color(.secondarySystemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
         }
     }
 
@@ -472,6 +501,7 @@ struct EncounterView: View {
                     Text("Leave blank to add details after the encounter ends.")
                 }
             }
+            .demoBanner()
             .navigationTitle("Exam Finding")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -521,9 +551,12 @@ struct EncounterView: View {
                                 .font(.title2.weight(.semibold))
 
                             Text("""
-                                This encounter will be audio-recorded and processed by an AI system \
-                                (Claude by Anthropic) to assist with clinical documentation. Photos \
-                                captured during the exam will also be analysed.
+                                This encounter will be audio-recorded. The glasses camera also \
+                                streams continuous video the entire time they are connected — \
+                                not only at the moment a photo is captured — so the physician can \
+                                capture a still exam finding on demand. Audio and any captured \
+                                exam photos are processed by an AI system (Claude by Anthropic) \
+                                to assist with clinical documentation.
                                 """)
                                 .foregroundStyle(.secondary)
 
@@ -612,6 +645,7 @@ struct EncounterView: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 16)
             }
+            .demoBanner()
             .navigationTitle("Patient Consent")
             .navigationBarTitleDisplayMode(.inline)
             .interactiveDismissDisabled()
@@ -622,6 +656,14 @@ struct EncounterView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                showSettings = true
+            } label: {
+                Image(systemName: "gearshape.2")
+            }
+            .accessibilityLabel("Settings")
+        }
         ToolbarItem(placement: .topBarTrailing) {
             Button {
                 showHardwareMapping = true
@@ -735,4 +777,54 @@ private struct FindingThumbnailView: View {
 
 #Preview("Recording") {
     EncounterView()
+}
+
+/// Exercises the Demo Mode pair explicitly (MockGlassesService + MockLLMService,
+/// isDemoMode: true) end-to-end in isolation from whatever AppMode is currently
+/// persisted — this is the "Demo pair" smoke test called for alongside the
+/// AppServices-based service factory. Tap "Find Glasses" → connect → "End Encounter"
+/// to walk the full scripted scenario.
+#Preview("Demo Mode") {
+    EncounterViewPreviewHost()
+}
+
+private struct EncounterViewPreviewHost: View {
+    @State private var viewModel = EncounterViewModel(
+        glassesService: MockGlassesService(),
+        llmService: MockLLMService(),
+        isDemoMode: true
+    )
+
+    var body: some View {
+        // Mirrors EncounterView's body structure closely enough to exercise the Demo
+        // pair's full state machine without needing a second EncounterView init overload.
+        NavigationStack {
+            Group {
+                switch viewModel.state {
+                case .idle:
+                    Button("Find Glasses") { Task { await viewModel.startDiscovery() } }
+                case .connecting:
+                    if let device = viewModel.discoveredDevices.first {
+                        Button("Connect to \(device.name)") {
+                            Task { await viewModel.connect(to: device, consentTimestamp: Date()) }
+                        }
+                    } else {
+                        ProgressView("Scanning…")
+                    }
+                case .recording, .processingNote, .complete:
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(viewModel.liveTranscript.isEmpty ? "Listening…" : viewModel.liveTranscript)
+                        Button("End Encounter") { Task { await viewModel.endEncounter() } }
+                        if let note = viewModel.generatedNote {
+                            Text("Note ready: \(note.chiefComplaint)")
+                                .font(.caption)
+                        }
+                    }
+                    .padding()
+                }
+            }
+            .demoBanner()
+            .navigationTitle("Demo Pair Preview")
+        }
+    }
 }

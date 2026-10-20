@@ -883,17 +883,23 @@ final class GlassesService: GlassesServiceProtocol {
 
 // MARK: - Mock Implementation
 
-/// Simulates glasses behaviour so the entire app can be built and run without hardware.
+/// Drives Demo Mode (see AppServices.swift) and is also usable for Previews/tests.
+///
+/// ## Device
+/// Surfaces a single device named "Demo Glasses" that connects in about a second —
+/// fast enough to feel instant, slow enough to show the connecting UI briefly so the
+/// flow reads the same as the real connection sequence.
 ///
 /// ## Audio
-/// Yields 100 ms of near-silent 16 kHz mono PCM every 100 ms so the speech-to-text
-/// pipeline can be exercised. For more realistic testing, replace `makeSimulatedAudioData()`
-/// with a real PCM file read from the app bundle.
+/// Demo Mode doesn't transcribe audio at all — EncounterViewModel streams
+/// `DemoContent.transcriptScript` directly into the UI instead (see
+/// `EncounterViewModel.startDemoTranscriptStreaming()`). `startAudioCapture()` here
+/// just returns an already-finished stream so the protocol contract is still satisfied.
 ///
 /// ## Photos
-/// Tries to load an image named **"MockExamFinding"** from the asset catalog.
-/// To use a realistic test image, add a JPEG or PNG with that name to `Assets.xcassets`.
-/// Falls back to a generated teal checkerboard placeholder when the asset is absent.
+/// Cycles through the three bundled placeholder exam illustrations named in
+/// `DemoContent.examPhotoAssetNames` ("DemoPhotoKnee", "DemoPhotoWound", "DemoPhotoRash"),
+/// each added to `Assets.xcassets`.
 @Observable
 class MockGlassesService: GlassesServiceProtocol {
 
@@ -905,20 +911,20 @@ class MockGlassesService: GlassesServiceProtocol {
     // ── Private state ─────────────────────────────────────────────────────────────
 
     private var audioContinuation: AsyncStream<AudioChunk>.Continuation?
-    private var audioTask: Task<Void, Never>?
 
-    /// Long-lived hardware event stream. Created in `init()`; never replaced.
+    /// Long-lived hardware event stream. Created in `init()`; never replaced. Demo Mode
+    /// never emits anything on it — findings are captured by the physician tapping
+    /// "Capture Exam Finding", exactly like the real on-screen path — but the stream
+    /// still needs to exist so EncounterViewModel's subscription loop has something to await.
     private(set) var hardwareEvents: AsyncStream<GlassesHardwareEvent>
     private var hardwareEventContinuation: AsyncStream<GlassesHardwareEvent>.Continuation?
 
-    /// Background task that emits simulated hardware events on a fixed schedule.
-    /// Started in `connect(to:)`, cancelled in `disconnect()`.
-    private var hardwareEventTask: Task<Void, Never>?
+    /// Which bundled demo photo `capturePhoto()` returns next; cycles through all three.
+    private var nextPhotoIndex = 0
 
-    /// Canned device list surfaced after `startDiscovery()` completes its simulated scan.
+    /// Single canned device surfaced after `startDiscovery()` completes its simulated scan.
     private let simulatedDevices: [GlassesDevice] = [
-        GlassesDevice(id: UUID(), name: "Ray-Ban Meta Studio (Mock)", signalStrength: -52),
-        GlassesDevice(id: UUID(), name: "Ray-Ban Meta Wayfarer (Mock)", signalStrength: -71),
+        GlassesDevice(id: UUID(), name: "Demo Glasses", signalStrength: -46),
     ]
 
     // ── Lifecycle ─────────────────────────────────────────────────────────────────
@@ -934,26 +940,23 @@ class MockGlassesService: GlassesServiceProtocol {
     func startDiscovery() async throws {
         discoveredDevices = []
         connectionStatus = .scanning
-        // Simulate the 1–3 s a real Bluetooth scan typically takes.
-        try await Task.sleep(for: .seconds(2))
+        // Quick but perceptible — long enough to show the scanning UI briefly.
+        try await Task.sleep(for: .milliseconds(400))
         discoveredDevices = simulatedDevices
     }
 
     func connect(to device: GlassesDevice) async throws {
         connectionStatus = .connecting
-        // Simulate SDK handshake latency.
-        try await Task.sleep(for: .milliseconds(900))
+        // "Connects after about 1 second" — see Demo Mode spec.
+        try await Task.sleep(for: .seconds(1))
         connectionStatus = .connected
-        // Begin emitting simulated hardware events so the encounter flow can be
-        // exercised end-to-end in the simulator without physical glasses.
-        startHardwareEventSimulation()
     }
 
     func disconnect() {
         stopAudioCapture()
-        stopHardwareEventSimulation()
         discoveredDevices = []
         connectionStatus = .disconnected
+        nextPhotoIndex = 0
     }
 
     func startAudioCapture() async throws -> AsyncStream<AudioChunk> {
@@ -961,30 +964,15 @@ class MockGlassesService: GlassesServiceProtocol {
             throw GlassesServiceError.notConnected
         }
         stopAudioCapture()
-
+        // Demo Mode streams its transcript directly (see EncounterViewModel); no
+        // audio chunks are ever needed, so return an already-finished stream.
         let (stream, continuation) = AsyncStream.makeStream(of: AudioChunk.self)
         audioContinuation = continuation
-
-        audioTask = Task { [weak self] in
-            while !Task.isCancelled {
-                if let self {
-                    continuation.yield(AudioChunk(
-                        data: self.makeSimulatedAudioData(),
-                        timestamp: Date(),
-                        durationMs: 100
-                    ))
-                }
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-            continuation.finish()
-        }
-
+        continuation.finish()
         return stream
     }
 
     func stopAudioCapture() {
-        audioTask?.cancel()
-        audioTask = nil
         audioContinuation?.finish()
         audioContinuation = nil
     }
@@ -996,78 +984,17 @@ class MockGlassesService: GlassesServiceProtocol {
         // Simulate the shutter-to-transfer delay.
         try await Task.sleep(for: .milliseconds(500))
 
-        if let image = UIImage(named: "MockExamFinding"),
-           let jpeg = image.jpegData(compressionQuality: 0.8) {
-            return jpeg
-        }
-        return makePlaceholderImageData()
-    }
-
-    // ── Hardware event simulation ─────────────────────────────────────────────────
-
-    /// Starts a repeating task that emits simulated hardware events.
-    ///
-    /// ## Simulated schedule (repeats indefinitely)
-    /// | Elapsed | Event                | Default action         |
-    /// |---------|----------------------|------------------------|
-    /// | +8 s    | cameraButtonPressed  | captureExamFinding     |
-    /// | +16 s   | sideDoubleTap        | captureExamFinding     |
-    /// | +24 s   | cameraButtonPressed  | captureExamFinding     |
-    /// | +32 s   | sideSingleTap        | startRecording         |
-    /// | +40 s   | longPressSide        | stopRecording          |
-    /// | +48 s   | voiceCommandDetected | captureExamFinding     |
-    private func startHardwareEventSimulation() {
-        stopHardwareEventSimulation()
-
-        let eventCycle: [GlassesHardwareEvent] = [
-            .cameraButtonPressed,
-            .sideDoubleTap,
-            .cameraButtonPressed,
-            .sideSingleTap,
-            .longPressSide,
-            .voiceCommandDetected("capture finding"),
+        let assetName = DemoContent.examPhotoAssetNames[
+            nextPhotoIndex % DemoContent.examPhotoAssetNames.count
         ]
-        let intervalSeconds: Double = 8
+        nextPhotoIndex += 1
 
-        hardwareEventTask = Task { [weak self] in
-            var index = 0
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(intervalSeconds))
-                guard let self, !Task.isCancelled else { break }
-                hardwareEventContinuation?.yield(eventCycle[index])
-                index = (index + 1) % eventCycle.count
-            }
+        guard let image = UIImage(named: assetName),
+              let jpeg = image.jpegData(compressionQuality: 0.85) else {
+            throw GlassesServiceError.photoCaptureFailed(
+                "Bundled demo asset \"\(assetName)\" is missing from Assets.xcassets."
+            )
         }
-    }
-
-    private func stopHardwareEventSimulation() {
-        hardwareEventTask?.cancel()
-        hardwareEventTask = nil
-    }
-
-    // ── Private helpers ───────────────────────────────────────────────────────────
-
-    private func makeSimulatedAudioData() -> Data {
-        let sampleCount = 1_600
-        var samples = [Int16](repeating: 0, count: sampleCount)
-        for i in 0..<sampleCount { samples[i] = Int16.random(in: -12...12) }
-        return samples.withUnsafeBytes { Data($0) }
-    }
-
-    private func makePlaceholderImageData() -> Data {
-        let size = CGSize(width: 200, height: 200)
-        let renderer = UIGraphicsImageRenderer(size: size)
-        return renderer.jpegData(withCompressionQuality: 0.8) { ctx in
-            UIColor.systemTeal.withAlphaComponent(0.55).setFill()
-            ctx.fill(CGRect(origin: .zero, size: size))
-            UIColor.white.withAlphaComponent(0.65).setFill()
-            let tile: CGFloat = 50
-            for row in 0..<4 {
-                for col in 0..<4 where (row + col).isMultiple(of: 2) {
-                    ctx.fill(CGRect(x: CGFloat(col) * tile, y: CGFloat(row) * tile,
-                                   width: tile, height: tile))
-                }
-            }
-        }
+        return jpeg
     }
 }
