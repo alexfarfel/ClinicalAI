@@ -76,7 +76,8 @@ struct LaunchChoiceView: View {
 
     private func choose(_ mode: AppMode) {
         AppServices.shared.setMode(mode)
-        appMode = mode
+        // Read back: Real mode falls back to Demo if the SDK can't be configured.
+        appMode = AppServices.shared.mode
     }
 }
 

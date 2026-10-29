@@ -380,8 +380,9 @@ final class GlassesService: GlassesServiceProtocol {
 
     // ── MWDAT SDK references ──────────────────────────────────────────────────────
 
-    /// The shared MWDAT singleton. Typed as `any WearablesInterface` per the SDK.
-    private let wearables: any WearablesInterface = Wearables.shared
+    /// The MWDAT handle, injected by `AppServices` (the only code allowed to obtain it, and
+    /// only after `Wearables.configure()` has run). Never reach for `Wearables.shared` here.
+    private let wearables: any WearablesInterface
 
     private var deviceSession: DeviceSession?
     private var cameraStream: MWDATCamera.Stream?
@@ -416,7 +417,8 @@ final class GlassesService: GlassesServiceProtocol {
 
     // MARK: - Init
 
-    init() {
+    init(wearables: any WearablesInterface) {
+        self.wearables = wearables
         let (hwStream, hwContinuation) = AsyncStream.makeStream(of: GlassesHardwareEvent.self)
         self.hardwareEvents = hwStream
         self.hardwareEventContinuation = hwContinuation
@@ -667,7 +669,7 @@ final class GlassesService: GlassesServiceProtocol {
     /// Call this if `discoveredDevices` remains empty after `startDiscovery()`.
     /// The physician completes pairing in the Meta AI app; on return, iOS calls the
     /// app's `onOpenURL` handler with a `clinicalai://` deep link which must be passed
-    /// to `Wearables.shared.handleUrl(_:)` (wired up in ClinicalAIApp).
+    /// to `handleUrl(_:)` on the handle from `AppServices.wearables()` (wired up in ClinicalAIApp).
     func startRegistration() async throws {
         try await wearables.startRegistration()
     }
