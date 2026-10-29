@@ -4,7 +4,7 @@
 // Responsibilities at launch:
 //   1. Show LaunchChoiceView ("Try Demo" / "Connect Glasses") until AppMode is chosen.
 //   2. In Real mode only: lazily call Wearables.configure() via AppServices (NOT here,
-//      and NOT at app init — see AppServices.configureWearablesIfNeeded()), observe
+//      and NOT at app init — see AppServices.ensureConfigured()), observe
 //      registrationStateStream(), and show MetaAIRegistrationView when the app is not
 //      yet registered with the Meta AI companion app (one-time physician setup).
 //   3. In Real mode only: check whether an Anthropic API key is in the Keychain; show
@@ -21,12 +21,12 @@
 //
 // Registration flow (one-time physician setup, Real mode only):
 //   a. SDK emits .available from registrationStateStream() → MetaAIRegistrationView appears.
-//   b. Physician taps "Set Up in Meta AI" → Wearables.shared.startRegistration() opens Meta AI.
+//   b. Physician taps "Set Up in Meta AI" → AppServices.wearables().startRegistration() opens Meta AI.
 //   c. Physician grants access in the Meta AI app and taps "Done".
 //   d. Meta AI redirects to AppLinkURLScheme (com.farfelmed.ClinicalAI://).
 //      iOS matches the scheme to CFBundleURLSchemes and calls onOpenURL — the app
 //      comes to the foreground immediately with no Safari round-trip.
-//   e. Wearables.shared.handleUrl(_:) processes the callback URL.
+//   e. AppServices.wearables().handleUrl(_:) processes the callback URL.
 //   f. SDK emits .registered → registration sheet dismisses automatically.
 //   g. On the next startDiscovery(), the glasses appear in devicesStream().
 //
@@ -56,6 +56,13 @@ struct ClinicalAIApp: App {
     /// LaunchChoiceView instead of the main app.
     @AppStorage(AppMode.storageKey) private var appMode: AppMode = .notSet
 
+    init() {
+        // Touch AppServices before any view reads the persisted mode: its init applies the
+        // crash-loop safety net (resets a stuck Real mode to Demo) and rewrites the mode
+        // key, which @AppStorage then picks up.
+        _ = AppServices.shared
+    }
+
     /// Tracks the current MWDAT registration state. Only ever populated in Real mode.
     /// Starts nil (stream not yet emitted); the .task below fills it on first emission.
     @State private var registrationState: RegistrationState? = nil
@@ -65,7 +72,7 @@ struct ClinicalAIApp: App {
     private var showRegistration: Bool {
         guard appMode == .real else { return false }
         switch registrationState {
-        case .some(.available), .some(.registering): return true
+        case .some(.unavailable), .some(.available), .some(.registering): return true
         default:                                     return false
         }
     }
@@ -83,6 +90,8 @@ struct ClinicalAIApp: App {
                     mainContent
                 }
             }
+            // ── Fallback-to-Demo notice (crash-loop safety net) ───────────────
+            .modifier(DemoFallbackNotice())
         }
     }
 
@@ -94,12 +103,14 @@ struct ClinicalAIApp: App {
             .sheet(isPresented: .constant(showRegistration)) {
                 MetaAIRegistrationView(
                     isRegistering: registrationState == .registering,
+                    isUnavailable: registrationState == .unavailable,
+                    onUseDemo: { AppServices.shared.setMode(.demo) },
                     onRegister: {
                         print("ClinicalAI 🔑 'Set Up in Meta AI' tapped — registrationState = \(String(describing: registrationState))")
                         Task {
                             do {
                                 print("ClinicalAI 🔑 Calling startRegistration()…")
-                                try await Wearables.shared.startRegistration()
+                                try await AppServices.wearables().startRegistration()
                                 print("ClinicalAI 🔑 startRegistration() returned without error")
                             } catch {
                                 print("ClinicalAI 🔑 startRegistration() failed: \(error)")
@@ -111,9 +122,9 @@ struct ClinicalAIApp: App {
                         Task {
                             do {
                                 print("ClinicalAI 🔑 Calling startUnregistration()…")
-                                try await Wearables.shared.startUnregistration()
+                                try await AppServices.wearables().startUnregistration()
                                 print("ClinicalAI 🔑 startUnregistration() complete — calling startRegistration()…")
-                                try await Wearables.shared.startRegistration()
+                                try await AppServices.wearables().startRegistration()
                                 print("ClinicalAI 🔑 startRegistration() returned without error after reset")
                             } catch {
                                 print("ClinicalAI 🔑 reset flow failed: \(error)")
@@ -137,7 +148,7 @@ struct ClinicalAIApp: App {
                 print("ClinicalAI 🔗 onOpenURL (custom scheme): \(url)")
                 Task {
                     do {
-                        let handled = try await Wearables.shared.handleUrl(url)
+                        let handled = try await AppServices.wearables().handleUrl(url)
                         print("ClinicalAI 🔗 handleUrl returned: \(handled)")
                     } catch {
                         print("ClinicalAI 🔗 handleUrl failed for \(url): \(error)")
@@ -152,7 +163,7 @@ struct ClinicalAIApp: App {
                 print("ClinicalAI 🔗 onContinueUserActivity (Universal Link): \(url)")
                 Task {
                     do {
-                        let handled = try await Wearables.shared.handleUrl(url)
+                        let handled = try await AppServices.wearables().handleUrl(url)
                         print("ClinicalAI 🔗 handleUrl returned: \(handled)")
                     } catch {
                         print("ClinicalAI 🔗 handleUrl failed for \(url): \(error)")
@@ -164,16 +175,45 @@ struct ClinicalAIApp: App {
             // makes "switch Demo → Real mid-session" configure the SDK and show the
             // right gates at the moment of the switch, not just at next launch.
             // In Demo mode this task returns immediately and touches NOTHING in
-            // MWDATCore — not even Wearables.shared — satisfying the Demo-mode
+            // MWDATCore — not even the SDK accessor — satisfying the Demo-mode
             // no-MWDAT-at-runtime invariant.
             .task(id: appMode) {
                 guard appMode == .real else { return }
-                AppServices.shared.configureWearablesIfNeeded()
                 showAPIKeySetup = !KeychainService.shared.hasAPIKey()
-                for await state in Wearables.shared.registrationStateStream() {
-                    print("ClinicalAI 🔑 registrationState → \(state)")
-                    registrationState = state
+                do {
+                    for await state in try AppServices.wearables().registrationStateStream() {
+                        print("ClinicalAI 🔑 registrationState → \(state)")
+                        registrationState = state
+                        AppServices.shared.markLaunchSucceeded()
+                    }
+                } catch {
+                    // AppServices already fell back to Demo and posted a notice; nothing
+                    // more to do here.
+                    print("ClinicalAI ⚠️ Real-mode setup unavailable: \(error)")
                 }
+            }
+    }
+}
+
+// MARK: - DemoFallbackNotice
+
+/// Shows `AppServices.notice` once, as an alert. Lives in its own modifier so the
+/// @Observable read happens inside a View body, where SwiftUI tracks it.
+private struct DemoFallbackNotice: ViewModifier {
+    /// Presentation is driven from @State after the view has appeared: an alert whose
+    /// binding is already true on the very first render is silently dropped by SwiftUI.
+    @State private var isPresented = false
+
+    func body(content: Content) -> some View {
+        let notice = AppServices.shared.notice
+        content
+            .task(id: notice) {
+                isPresented = notice != nil
+            }
+            .alert("Switched to Demo Mode", isPresented: $isPresented) {
+                Button("OK", role: .cancel) { AppServices.shared.dismissNotice() }
+            } message: {
+                Text(notice ?? "")
             }
     }
 }
@@ -188,13 +228,16 @@ private struct MetaAIRegistrationView: View {
 
     /// True while the SDK handshake is in progress (state == .registering).
     let isRegistering: Bool
+    /// True when the SDK reports `.unavailable` (Meta AI app missing/unsupported, no Bluetooth).
+    let isUnavailable: Bool
+    let onUseDemo: () -> Void
     let onRegister: () -> Void
     let onReset: () -> Void
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 28) {
-                Spacer()
+                Spacer(minLength: 0)
 
                 Image(systemName: "eyeglasses")
                     .font(.system(size: 72, weight: .thin))
@@ -204,10 +247,13 @@ private struct MetaAIRegistrationView: View {
                     Text("Connect Your Glasses")
                         .font(.title2.weight(.semibold))
 
-                    Text("ClinicalAI needs to register with the Meta AI app before it can connect to your Ray-Ban Meta glasses. This one-time setup takes about 30 seconds.")
+                    Text(isUnavailable
+                         ? "Glasses can't be used right now. Make sure the Meta AI app is installed, Bluetooth is on, and Developer Mode is enabled — or continue in Demo mode."
+                         : "ClinicalAI needs to register with the Meta AI app before it can connect to your Ray-Ban Meta glasses. This one-time setup takes about 30 seconds.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 8)
                 }
 
@@ -215,7 +261,18 @@ private struct MetaAIRegistrationView: View {
 
                 // While the handshake is in flight show a spinner so the
                 // physician knows to switch to the Meta AI app.
-                if isRegistering {
+                if isUnavailable {
+                    Button(action: onUseDemo) {
+                        Label("Use Demo Mode", systemImage: "play.circle.fill")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 16)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 32)
+                } else if isRegistering {
                     VStack(spacing: 12) {
                         ProgressView()
                             .scaleEffect(1.3)
