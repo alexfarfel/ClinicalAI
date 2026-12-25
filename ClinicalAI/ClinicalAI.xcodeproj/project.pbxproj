@@ -13,7 +13,7 @@
 
 /* Begin PBXFileReference section */
 		A35DDBF22FCE80E500AC8FF0 /* ClinicalAI.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClinicalAI.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		A35DDC512FD0A36100AC8FF0 /* Secrets.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Secrets.xcconfig; sourceTree = "<group>"; };
+		A35DDC512FD0A36100AC8FF0 /* Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Base.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -54,7 +54,7 @@
 			isa = PBXGroup;
 			children = (
 				A35DDBF42FCE80E500AC8FF0 /* ClinicalAI */,
-				A35DDC512FD0A36100AC8FF0 /* Secrets.xcconfig */,
+				A35DDC512FD0A36100AC8FF0 /* Base.xcconfig */,
 				A35DDE162FD0C99200AC8FF0 /* Frameworks */,
 				A35DDBF32FCE80E500AC8FF0 /* Products */,
 			);
@@ -170,7 +170,7 @@
 /* Begin XCBuildConfiguration section */
 		A35DDBFB2FCE80E600AC8FF0 /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = A35DDC512FD0A36100AC8FF0 /* Secrets.xcconfig */;
+			baseConfigurationReference = A35DDC512FD0A36100AC8FF0 /* Base.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
@@ -221,7 +221,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 26.2;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
@@ -234,7 +234,7 @@
 		};
 		A35DDBFC2FCE80E600AC8FF0 /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = A35DDC512FD0A36100AC8FF0 /* Secrets.xcconfig */;
+			baseConfigurationReference = A35DDC512FD0A36100AC8FF0 /* Base.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
@@ -279,7 +279,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 26.2;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
@@ -297,7 +297,6 @@
 				CODE_SIGN_ENTITLEMENTS = ClinicalAI/ClinicalAI.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 2;
-				DEVELOPMENT_TEAM = F74TQ3S46Y;
 				ENABLE_PREVIEWS = YES;
 				INFOPLIST_FILE = ClinicalAI/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -305,7 +304,6 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.farfelmed.ClinicalAI;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -325,7 +323,6 @@
 				CODE_SIGN_ENTITLEMENTS = ClinicalAI/ClinicalAI.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 2;
-				DEVELOPMENT_TEAM = F74TQ3S46Y;
 				ENABLE_PREVIEWS = YES;
 				INFOPLIST_FILE = ClinicalAI/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -333,7 +330,6 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.farfelmed.ClinicalAI;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;

@@ -1,0 +1,19 @@
+// Base.xcconfig
+// ClinicalAI — committed build configuration. A fresh clone builds with no setup.
+//
+// Every value below is a default. To override any of them locally (your own Apple
+// team, your own bundle ID, real Meta credentials), create Secrets.xcconfig next to
+// this file (copy Secrets.xcconfig.example). That file is git-ignored and, when
+// present, is included LAST so its values win. It is optional.
+
+// Meta Wearables SDK credentials. Placeholders are fine for Demo Mode and simulator builds.
+META_APP_ID = YOUR_META_APP_ID_HERE
+CLIENT_TOKEN = YOUR_CLIENT_TOKEN_HERE
+
+// Signing. Defaults are the project owner's team and bundle ID.
+// Override both in Secrets.xcconfig to run on your own device.
+DEVELOPMENT_TEAM = F74TQ3S46Y
+PRODUCT_BUNDLE_IDENTIFIER = com.farfelmed.ClinicalAI
+
+// Optional, git-ignored local overrides (the "?" makes a missing file not an error).
+#include? "Secrets.xcconfig"
