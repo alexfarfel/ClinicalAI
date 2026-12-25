@@ -49,8 +49,8 @@
   no longer available during active recording (see device-testing fixes below)
 - Voice Consult now passes the finalized note on EVERY conversation turn (not just the
   opening message) — see device-testing fixes below
-- Deployment target lowered from iOS 26.2 to 17.0; builds for the simulator. Not yet run
-  on an iOS 17 runtime (only the iOS 26 simulator was available).
+- Deployment target is iOS 26.0 (an iOS 17.0 target also compiled for the simulator but was
+  never run on an iOS 17 runtime, so it was not adopted).
 - Next steps: see the "Next Steps" section at the bottom.
 
 ## Device-testing fixes (later session — commit that followed bf2a072)
@@ -97,7 +97,7 @@ structured SOAP-format physician notes incorporating physical exam findings. Pha
 adds a real-time AI diagnostic partner.
 
 ## Tech stack
-- Swift 5 language mode (Xcode 26+) + SwiftUI, iOS 17.0 deployment target
+- Swift 5 language mode (Xcode 26+) + SwiftUI, iOS 26.0 deployment target
 - Meta AI glasses via Meta Wearables Swift SDK (see "Meta Wearables SDK" below; pinned
   in the committed Package.resolved)
 - Anthropic Claude API (model: claude-sonnet-5)

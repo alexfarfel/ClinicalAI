@@ -7,7 +7,7 @@ iOS app that pairs Meta AI glasses with Claude to draft clinical notes from an e
 
 ## Quick start (Demo Mode: no glasses, no API key, no config files)
 
-You need a Mac with Xcode 26 or later. The app targets iOS 17.0+.
+You need a Mac with Xcode 26 or later. The app targets iOS 26.0+.
 
 1. Clone the repo.
 2. Open `ClinicalAI/ClinicalAI.xcodeproj` and let Swift Package Manager finish resolving.
