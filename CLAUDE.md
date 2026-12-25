@@ -1,6 +1,6 @@
 # ClinicalAI
 
-## Demo vs. Real mode (TestFlight session)
+## Demo vs. Real mode
 - `AppMode` (notSet / demo / real) is persisted via `@AppStorage(AppMode.storageKey)`.
   First launch shows `LaunchChoiceView` ("Try Demo" / "Connect Glasses"); `SettingsView`
   lets the physician switch later.
@@ -33,7 +33,9 @@
   `safeAreaInset`, so it has to be applied again inside each one.
 
 ## Current Status (update this each session)
-- Prompts 1-7 COMPLETE + audio/photo/note-gen + voice consult
+- Prompts 1-7 COMPLETE (scaffold, models, GlassesService with real MWDAT SDK, LLMService
+  with Keychain, EncounterView, NoteView, DiagnosticView) + audio/photo/note-gen + voice
+  consult. Meta glasses connected and authenticated.
 - Pre-encounter consent sheet with timestamp added
 - Audio capture fixed: .record + .measurement + allowBluetooth, Float32→Int16 tap
 - SFSpeechRecognizer transcription in LLMService.transcribeAudio(), now CHUNKED
@@ -42,14 +44,14 @@
 - Note generation uses real transcript + real images via Claude multimodal API
 - Console logs: 📝 audio capture started/stopped, transcription (per-chunk), photo,
   note generation, model string printed before every Claude API call
-- Claude model bumped to "claude-sonnet-5" (was stale "claude-sonnet-4-20250514")
+- Claude model is "claude-sonnet-5" (single `model` constant in LLMService)
 - Voice Consult moved to POST-encounter only — "Discuss with AI" button on NoteView,
   no longer available during active recording (see device-testing fixes below)
 - Voice Consult now passes the finalized note on EVERY conversation turn (not just the
   opening message) — see device-testing fixes below
-- Next: first real end-to-end encounter test with glasses, confirm chunked
-  transcription covers a full 300–500s+ encounter and Voice Consult launches cleanly
-  from NoteView, and confirm follow-up Voice Consult questions get note-grounded answers
+- Deployment target lowered from iOS 26.2 to 17.0; builds for the simulator. Not yet run
+  on an iOS 17 runtime (only the iOS 26 simulator was available).
+- Next steps: see the "Next Steps" section at the bottom.
 
 ## Device-testing fixes (later session — commit that followed bf2a072)
 - Closed the scope gap flagged in commit bf2a072: the note's chief complaint/assessment/
@@ -95,28 +97,51 @@ structured SOAP-format physician notes incorporating physical exam findings. Pha
 adds a real-time AI diagnostic partner.
 
 ## Tech stack
-- Swift 5.9 + SwiftUI (iOS 17 minimum)
-- Meta AI glasses via Meta Wearables Swift SDK (verify current package URL at 
-  https://developers.meta.com/)
+- Swift 5 language mode (Xcode 26+) + SwiftUI, iOS 17.0 deployment target
+- Meta AI glasses via Meta Wearables Swift SDK (see "Meta Wearables SDK" below; pinned
+  in the committed Package.resolved)
 - Anthropic Claude API (model: claude-sonnet-5)
 - Swift Package Manager for dependencies
 
+## Building and configuration
+- A fresh clone builds with no manual steps (Demo Mode, simulator). Open
+  `ClinicalAI/ClinicalAI.xcodeproj`.
+- `ClinicalAI/Base.xcconfig` is committed and is the project's base configuration. It holds
+  placeholder `META_APP_ID`/`CLIENT_TOKEN` and the default `DEVELOPMENT_TEAM` and
+  `PRODUCT_BUNDLE_IDENTIFIER`, then does `#include? "Secrets.xcconfig"`.
+- `ClinicalAI/Secrets.xcconfig` is OPTIONAL and git-ignored. Create it from
+  `Secrets.xcconfig.example` only to override those values (real Meta credentials, your own
+  Apple team or bundle ID). Never commit it, and never commit personal signing changes.
+- Do not set `DEVELOPMENT_TEAM` or `PRODUCT_BUNDLE_IDENTIFIER` in the target's build
+  settings; the xcconfig supplies them. `Info.plist` reads them via `$(...)`.
+- `.well-known/apple-app-site-association` and the associated domain in the entitlements are
+  still tied to the owner's team and bundle ID (Universal Links), so the Meta registration
+  callback only works for the owner's build. The custom URL scheme (the bundle ID) is the
+  fallback that works for overrides.
+
 ## Project structure
-- ClinicalAI/App/ — app entry point and root navigation
-- ClinicalAI/Features/Encounter/ — recording session management and active encounter UI
-- ClinicalAI/Features/Notes/ — note generation, display, and editing (Phase 1)
-- ClinicalAI/Features/Diagnostic/ — AI diagnostic partner chat interface (Phase 2)
-- ClinicalAI/Services/GlassesService.swift — Meta SDK + Bluetooth connection
-- ClinicalAI/Services/LLMService.swift — Claude API calls and prompt engineering
-- ClinicalAI/Services/EncryptionService.swift — data encryption at rest
-- ClinicalAI/Models/ — shared data structures
+Swift sources are under `ClinicalAI/ClinicalAI/` (repo root → Xcode project folder → sources).
+- App/ — app entry point, launch choice (demo/real), settings, API key setup, demo banner
+- Features/Encounter/ — recording session management and active encounter UI
+- Features/Notes/ — note generation, display, and editing (Phase 1)
+- Features/Diagnostic/ — VoiceConsultationView/ViewModel (live, post-encounter). 
+  DiagnosticView/DiagnosticViewModel (text chat) still exist but nothing navigates to them.
+- Services/AppServices.swift — the only place that chooses real vs. mock services
+- Services/GlassesService.swift — Meta SDK + Bluetooth connection (and MockGlassesService)
+- Services/LLMService.swift — Claude API calls and prompt engineering (and MockLLMService)
+- Services/DemoContent.swift — all Demo Mode content
+- Services/KeychainService.swift — API key storage
+- Services/EncryptionService.swift — data encryption at rest
+- Models/ — shared data structures
 
 ## Key rules — never break these
 - API keys live in the iOS Keychain only. Never hardcode them in source files.
 - Never persist raw audio or images after note generation is complete (patient privacy).
 - All patient data must be encrypted at rest using CryptoKit.
-- Always use async/await — no Combine, no callbacks.
-- Every service must have a protocol and a Mock implementation for testing.
+- Always use async/await — no Combine, no callbacks. (SDK `Announcer` listeners are bridged
+  to async/await with continuations.)
+- Glasses, LLM and encryption services have a protocol and a Mock implementation
+  (KeychainService is the exception). New services should follow the same pattern.
 - Code must be extensively commented. The primary maintainer is a physician, not 
   a software engineer.
 
@@ -156,7 +181,8 @@ Services are injected via protocol so they can be swapped for mocks during devel
   List { ForEach(array) { item in ... } }
 - Do NOT put @MainActor on a SwiftUI View struct, a protocol, 
   or a Mock class/init — this causes cascading concurrency errors 
-  with the project's Swift 6 upcoming-feature flags
+  with the project's concurrency settings (default MainActor isolation, approachable
+  concurrency)
 - @Observable ViewModel: no @MainActor on class or init; use 
   default service values directly in init()
 - View declares viewModel as: @State private var viewModel = EncounterViewModel()
@@ -165,7 +191,7 @@ Services are injected via protocol so they can be swapped for mocks during devel
   func that accepts [GlassesDevice] as an explicit parameter, 
   and write ForEach(devices, id: \GlassesDevice.id) { (d: GlassesDevice) in
   — the explicit key-path root avoids Binding<C> overload ambiguity
-  from InferIsolatedConformances upcoming-feature flag
+  from the project's concurrency settings
 - Types passed across task/actor boundaries (e.g. GlassesDevice) 
   must conform to Sendable
 - ShapeStyle.tertiaryLabel removed in iOS 26 SDK — use .tertiary
@@ -177,34 +203,25 @@ Services are injected via protocol so they can be swapped for mocks during devel
 - Multi-line Swift string literals: every line inside must be 
   indented at least as far as the closing triple-quote
   
-  ## Git Structure
-- Outer repo: ~/Desktop/ClinicalAI (git lives here)
-- Swift files live in ClinicalAI/ClinicalAI/
-- Previously had broken submodule — fixed in commit 54d80b1
-- Always commit from ~/Desktop/ClinicalAI
-
-## Current Status — COMPLETE
-- ✅ Prompt 1: Project scaffold
-- ✅ Prompt 2: Data models
-- ✅ Prompt 3: GlassesService — real MWDAT SDK connected
-- ✅ Prompt 4: LLMService — Claude API with Keychain
-- ✅ Prompt 5: EncounterView — recording with glasses
-- ✅ Prompt 6: NoteView — SOAP note review and export
-- ✅ Prompt 7: DiagnosticView — AI diagnostic partner
-- ✅ Meta glasses connected and authenticated
-- ✅ All code on GitHub
-
-## Next Steps
-- Run first real encounter test with glasses
-- IRB approval before any real patient data
-- Share with e-HAIL and clinical informatics faculty
-- Distribute via Meta release channel to pilot users
+## Git Structure
+- Single repo at ~/Desktop/ClinicalAI (git lives here); always commit from there.
+- Xcode project: ClinicalAI/ClinicalAI.xcodeproj. Swift files: ClinicalAI/ClinicalAI/.
+- Previously had a broken submodule — fixed in commit 54d80b1.
+- Branch from `main` (`feature/...`, `fix/...`, `chore/...`) and open a pull request.
 
 ## MWDAT SDK Facts
-- Correct imports: import
+- Correct imports: `import MWDATCore` and `import MWDATCamera`
 - CRITICAL: session.start() returning does NOT mean the 
   session is ready. Must wait for stateStream() to emit 
   .started before calling addStream(config:) — otherwise 
   addStream silently returns nil. Always: start() → 
   wait for .started via stateStream() → addStream()
 
+## Next Steps
+- First real end-to-end encounter test with glasses: confirm chunked transcription covers a
+  full 300–500s+ encounter, Voice Consult launches cleanly from NoteView, and follow-up
+  questions get note-grounded answers
+- IRB approval before any real patient data
+- Share with e-HAIL and clinical informatics faculty
+- Distribute to pilot users (Meta says App Store submission isn't supported yet; confirm
+  the current TestFlight/release-channel options with Meta before relying on either)

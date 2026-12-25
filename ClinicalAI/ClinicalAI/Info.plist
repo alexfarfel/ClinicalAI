@@ -23,7 +23,7 @@
 		<dict>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>com.farfelmed.ClinicalAI</string>
+				<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 			</array>
 		</dict>
 	</array>
@@ -38,13 +38,13 @@
 	<key>MWDAT</key>
 	<dict>
 		<key>AppLinkURLScheme</key>
-		<string>com.farfelmed.ClinicalAI://</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER)://</string>
 		<key>ClientToken</key>
 		<string>$(CLIENT_TOKEN)</string>
 		<key>MetaAppID</key>
 		<string>$(META_APP_ID)</string>
 		<key>TeamID</key>
-		<string>F74TQ3S46Y</string>
+		<string>$(DEVELOPMENT_TEAM)</string>
 	</dict>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>ClinicalAI uses Bluetooth to connect to your Meta AI glasses for audio capture and photo capture during patient encounters.</string>

@@ -26,9 +26,12 @@ DerivedData/
 # ── Swift Package Manager ─────────────────────────────────────────────────────
 .build/
 Packages/
-*.resolved
+# Package.resolved is committed so everyone builds with the same SDK version
 
 # ── macOS ─────────────────────────────────────────────────────────────────────
 .DS_Store
 .AppleDouble
 .LSOverride
+
+# Personal Claude Code settings
+.claude/settings.local.json
